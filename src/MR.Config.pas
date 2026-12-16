@@ -135,6 +135,10 @@ var
   I: Integer;
 begin
   Result := False;
+  if AModel = '' then
+    Exit;
+  if SameText(FDefaultModel, AModel) then
+    Exit(True);
   for I := 0 to High(FModels) do
     if SameText(FModels[I], AModel) then
       Exit(True);
@@ -148,7 +152,7 @@ begin
   FHost := '127.0.0.1';
   FPort := 8787;
   FMaxThreads := 32;
-  FClientApiKey := '';
+  FClientApiKey := 'local-dev-key';
   FTotalTimeoutMs := 120000;
   FMaxAttempts := 3;
   FLogDir := 'logs';
@@ -231,13 +235,74 @@ begin
   end;
 end;
 
+{ 校验 }
+
+function MRIsLoopbackHost(const AHost: string): Boolean;
+var
+  H: string;
+begin
+  H := LowerCase(Trim(AHost));
+  Result := (H = '') or (H = '127.0.0.1') or (H = 'localhost') or
+    (H = '::1') or (H = '[::1]');
+end;
+
+procedure ValidateConfig(AConfig: TMRConfig);
+var
+  I, J: Integer;
+  Plan: TMRPlan;
+  Ids: TArray<string>;
+  Pair: TPair<string, TArray<string>>;
+begin
+  if (AConfig.FPort < 1) or (AConfig.FPort > 65535) then
+    raise Exception.CreateFmt('server.port 必须在 1..65535 之间，当前为 %d', [AConfig.FPort]);
+  if AConfig.FMaxThreads < 1 then
+    raise Exception.Create('server.max_threads 必须大于 0');
+  if AConfig.FTotalTimeoutMs < 1000 then
+    raise Exception.Create('request.total_timeout_ms 不能小于 1000');
+  if AConfig.FMaxAttempts < 1 then
+    raise Exception.Create('request.max_attempts 必须大于 0');
+  if (not MRIsLoopbackHost(AConfig.FHost)) and (Trim(AConfig.FClientApiKey) = '') then
+    raise Exception.Create('监听非回环地址时必须设置 server.client_api_key');
+
+  for I := 0 to AConfig.FPlans.Count - 1 do
+  begin
+    Plan := AConfig.FPlans[I];
+    if Plan.Id = '' then
+      raise Exception.CreateFmt('plans[%d] 缺少 id', [I]);
+    for J := 0 to I - 1 do
+      if SameText(AConfig.FPlans[J].Id, Plan.Id) then
+        raise Exception.CreateFmt('plan id 重复：%s', [Plan.Id]);
+
+    if not (Plan.BaseUrl.StartsWith('http://', True) or
+      Plan.BaseUrl.StartsWith('https://', True)) then
+      raise Exception.CreateFmt('plan "%s" 的 base_url 必须以 http:// 或 https:// 开头', [Plan.Id]);
+    if Plan.TimeoutMs < 0 then
+      raise Exception.CreateFmt('plan "%s" 的 timeout_ms 不能为负数', [Plan.Id]);
+    if Plan.RpmLimit < 0 then
+      raise Exception.CreateFmt('plan "%s" 的 rpm_limit 不能为负数', [Plan.Id]);
+    if Plan.DailyTokenLimit < 0 then
+      raise Exception.CreateFmt('plan "%s" 的 daily_token_limit 不能为负数', [Plan.Id]);
+  end;
+
+  for Pair in AConfig.FRoutes do
+  begin
+    Ids := Pair.Value;
+    if Length(Ids) = 0 then
+      raise Exception.CreateFmt('routes 中 alias "%s" 的 plans 不能为空', [Pair.Key]);
+    for I := 0 to High(Ids) do
+      if AConfig.FindPlan(Ids[I]) = nil then
+        raise Exception.CreateFmt('routes 中 alias "%s" 引用了不存在的 plan "%s"',
+          [Pair.Key, Ids[I]]);
+  end;
+end;
+
 { 解析 }
 
 class function TMRConfig.LoadFromFile(const APath: string): TMRConfig;
 var
   Raw: string;
   Root: TJSONValue;
-  O, Srv, LogCfg, ReqCfg, Extra: TJSONObject;
+  O, Srv, LogCfg, ReqCfg: TJSONObject;
   PlansArr, RoutesArr, ModelsArr: TJSONArray;
   Item, Route: TJSONObject;
   Plan: TMRPlan;
@@ -247,11 +312,14 @@ var
   Pair: TJSONPair;
   ExtraObj: TJSONObject;
   Ids: TArray<string>;
+  S: string;
 begin
   if not FileExists(APath) then
     raise Exception.CreateFmt('配置文件不存在：%s', [APath]);
 
   Raw := TFile.ReadAllText(APath, TEncoding.UTF8);
+  if (Length(Raw) > 0) and (Raw[1] = #$FEFF) then
+    Delete(Raw, 1, 1);
   Root := TJSONObject.ParseJSONValue(Raw);
   if not (Root is TJSONObject) then
   begin
@@ -267,11 +335,13 @@ begin
     Srv := MRJsonObj(O, 'server');
     if Srv <> nil then
     begin
-      Result0.FHost := MRJsonStr(Srv, 'host', Result0.FHost);
+      Result0.FHost := Trim(MRJsonStr(Srv, 'host', Result0.FHost));
       Result0.FPort := MRJsonInt(Srv, 'port', Result0.FPort);
       Result0.FMaxThreads := MRJsonInt(Srv, 'max_threads', Result0.FMaxThreads);
-      Result0.FClientApiKey := MRJsonStr(Srv, 'client_api_key', '');
+      Result0.FClientApiKey := MRJsonStr(Srv, 'client_api_key', Result0.FClientApiKey);
     end;
+    if Result0.FHost = '' then
+      Result0.FHost := '127.0.0.1';
 
     LogCfg := MRJsonObj(O, 'logging');
     if LogCfg <> nil then
@@ -298,7 +368,7 @@ begin
         Item := TJSONObject(PlansArr.Items[I]);
         Plan := TMRPlan.Create;
         try
-          Plan.Id := MRJsonStr(Item, 'id');
+          Plan.Id := Trim(MRJsonStr(Item, 'id'));
           if Plan.Id = '' then
             raise Exception.CreateFmt('plans[%d] 缺少 id', [I]);
           Plan.DisplayName := MRJsonStr(Item, 'display_name', Plan.Id);
@@ -306,17 +376,23 @@ begin
           if not MRTextToWire(MRJsonStr(Item, 'wire', 'openai'), Wire) then
             raise Exception.CreateFmt('plans[%d] 的 wire 只能是 openai / anthropic', [I]);
           Plan.Wire := Wire;
-          Plan.BaseUrl := MRJsonStr(Item, 'base_url');
+          Plan.BaseUrl := Trim(MRJsonStr(Item, 'base_url'));
           if Plan.BaseUrl = '' then
             raise Exception.CreateFmt('plans[%d] 缺少 base_url', [I]);
-          Plan.ApiKey := MRJsonStr(Item, 'api_key');
-          Plan.DefaultModel := MRJsonStr(Item, 'default_model');
+          Plan.ApiKey := Trim(MRJsonStr(Item, 'api_key'));
+          Plan.DefaultModel := Trim(MRJsonStr(Item, 'default_model'));
           ModelsArr := MRJsonArr(Item, 'models');
           if ModelsArr <> nil then
           begin
-            SetLength(Plan.Models, ModelsArr.Count);
+            SetLength(Plan.Models, 0);
             for J := 0 to ModelsArr.Count - 1 do
-              Plan.Models[J] := ModelsArr.Items[J].Value;
+            begin
+              S := Trim(ModelsArr.Items[J].Value);
+              if S = '' then
+                Continue;
+              SetLength(Plan.Models, Length(Plan.Models) + 1);
+              Plan.Models[High(Plan.Models)] := S;
+            end;
           end;
           Plan.Priority := MRJsonInt(Item, 'priority', 0);
           Plan.Enabled := MRJsonBool(Item, 'enabled', True);
@@ -348,13 +424,20 @@ begin
           Continue;
         Route := TJSONObject(RoutesArr.Items[I]);
         Ids := MRJsonStrArray(Route, 'plans');
-        if MRJsonStr(Route, 'alias') <> '' then
-          Result0.FRoutes.AddOrSetValue(LowerCase(MRJsonStr(Route, 'alias')), Ids);
+        S := LowerCase(Trim(MRJsonStr(Route, 'alias')));
+        if S <> '' then
+        begin
+          if Result0.FRoutes.ContainsKey(S) then
+            raise Exception.CreateFmt('routes 中 alias 重复：%s', [S]);
+          Result0.FRoutes.Add(S, Ids);
+        end;
       end;
     end;
 
     if Result0.FPlans.Count = 0 then
       raise Exception.Create('配置里没有任何 plan，至少登记一条');
+
+    ValidateConfig(Result0);
   except
     Result0.Free;
     raise;

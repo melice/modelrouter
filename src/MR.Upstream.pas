@@ -48,6 +48,8 @@ type
     procedure Drain;
   public
     constructor Create(const ASink: TMRChunkProc);
+    /// 把最后一段没有换行结尾的数据也交出去（上游错误体常见）
+    procedure Flush;
     function Read(var Buffer; Count: Longint): Longint; override;
     function Write(const Buffer; Count: Longint): Longint; override;
     function Seek(const Offset: Int64; Origin: TSeekOrigin): Int64; override;
@@ -75,17 +77,18 @@ begin
   Old := Length(FPending);
   SetLength(FPending, Old + Count);
   Move(Buffer, FPending[Old], Count);
+  Inc(FPosition, Count);
   Drain;
   Result := Count;
 end;
 
 function TMRStreamSink.Seek(const Offset: Int64; Origin: TSeekOrigin): Int64;
 begin
-  case Origin of
-    soBeginning: FPosition := Offset;
-    soCurrent: Inc(FPosition, Offset);
-    soEnd: FPosition := Offset; // 接收器不支持回读
-  end;
+  if Origin = soBeginning then
+    FPosition := Offset
+  else if Origin = soCurrent then
+    Inc(FPosition, Offset);
+  // soEnd：只写不读，不支持从末尾定位
   Result := FPosition;
 end;
 
@@ -121,26 +124,61 @@ begin
   end;
 end;
 
+procedure TMRStreamSink.Flush;
+var
+  Line: string;
+begin
+  if (Length(FPending) = 0) or (not Assigned(FSink)) then
+    Exit;
+  Line := TEncoding.UTF8.GetString(FPending);
+  SetLength(FPending, 0);
+  FSink(Line);
+end;
+
+procedure AddOrReplaceHeader(AList: TList<TNameValuePair>;
+  const AName, AValue: string);
+var
+  I: Integer;
+  Item: TNameValuePair;
+begin
+  for I := AList.Count - 1 downto 0 do
+    if SameText(AList[I].Name, AName) then
+      AList.Delete(I);
+  if AValue <> '' then
+  begin
+    Item.Name := AName;
+    Item.Value := AValue;
+    AList.Add(Item);
+  end;
+end;
+
 function BuildHeaders(APlan: TMRPlan; const AAccept: string): TNetHeaders;
 var
   List: TList<TNameValuePair>;
   Pair: TPair<string, string>;
+  I: Integer;
 begin
   List := TList<TNameValuePair>.Create;
   try
     if APlan.Wire = wfAnthropic then
     begin
-      List.Add(TNameValuePair.Create('x-api-key', APlan.ApiKey));
-      List.Add(TNameValuePair.Create('anthropic-version', '2023-06-01'));
+      AddOrReplaceHeader(List, 'x-api-key', APlan.ApiKey);
+      AddOrReplaceHeader(List, 'anthropic-version', '2023-06-01');
     end
-    else
-      List.Add(TNameValuePair.Create('Authorization', 'Bearer ' + APlan.ApiKey));
+    else if Trim(APlan.ApiKey) <> '' then
+      AddOrReplaceHeader(List, 'Authorization', 'Bearer ' + APlan.ApiKey);
 
-    List.Add(TNameValuePair.Create('Content-Type', 'application/json'));
-    List.Add(TNameValuePair.Create('Accept', AAccept));
+    AddOrReplaceHeader(List, 'Content-Type', 'application/json');
+    AddOrReplaceHeader(List, 'Accept', AAccept);
+
+    // 配置里的额外头最后写入，允许覆盖上面的默认值（例如自定义鉴权头）
     for Pair in APlan.ExtraHeaders do
-      List.Add(TNameValuePair.Create(Pair.Key, Pair.Value));
-    Result := List.ToArray;
+      if Trim(Pair.Key) <> '' then
+        AddOrReplaceHeader(List, Pair.Key, Pair.Value);
+
+    SetLength(Result, List.Count);
+    for I := 0 to List.Count - 1 do
+      Result[I] := List[I];
   finally
     List.Free;
   end;
@@ -183,6 +221,7 @@ begin
       end;
     end;
   finally
+    Resp := nil;
     Src.Free;
     Client.Free;
   end;
@@ -215,6 +254,8 @@ begin
         BuildHeaders(APlan, 'text/event-stream'));
       Result := True;
       AStatusCode := Resp.StatusCode;
+      // 上游可能最后一行没有换行（尤其是 JSON 错误体），这里补一次
+      Sink.Flush;
     except
       on E: Exception do
       begin

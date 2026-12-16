@@ -256,9 +256,13 @@ end;
 
 function MRIsRetryableStatus(AStatus: Integer): Boolean;
 begin
-  // 0 = 网络层失败；其余为常见的临时性错误或“这个 plan 用不了”
+  // 0 = 网络层失败；401/403/404 表示“这个 plan 用不了”，换下一个 plan 往往有效
+  if AStatus = 0 then
+    Exit(True);
+  if AStatus >= 500 then
+    Exit(True);
   case AStatus of
-    0, 404, 408, 409, 425, 429, 500, 502, 503, 504: Result := True;
+    401, 403, 404, 408, 409, 425, 429: Result := True;
   else
     Result := False;
   end;
