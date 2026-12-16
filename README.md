@@ -308,6 +308,7 @@ Anthropic Messages 请求；`system`、`content` 块、`tools`、`tool_result` �
 - 密钥以明文存在 `config.json`（该文件已在 `.gitignore` 中）；Windows DPAPI 加密列为后续工作。
 - 用量统计只在内存里，重启清零；SQLite 持久化未做。流式请求的 token 用量不会回填到 `request_done`（统一记 0），即使跨协议翻译过程中读到了上游 `usage`。
 - 跨协议流式会丢弃 Anthropic 的 `thinking` / `redacted_thinking` 内容；OpenAI 也没有对应的思维链字段。
+- 跨协议翻译会忽略上游的 SSE 注释/心跳行；同协议透传会原样保留。
 - OpenAI → Anthropic 的 `tool_calls` 参数会缓存到流结束再一次性输出，因此工具调用参数不是逐 token 到达；这是为了满足 Anthropic 内容块顺序开闭的约束。
 - 跨协议流式请求会按统一模型重建请求体，只携带公共字段（model / messages / max_tokens / temperature / top_p / stop / tools / stream）；`response_format`、`tool_choice`、`logprobs` 等供应商特有字段不会跨协议传递。同协议流式透传不受影响。
 - 客户端断连在写下一块 SSE 或 Indy 报告连接关闭时才被发现；如果上游此时长时间没有输出，仍可能等到上游超时才结束。

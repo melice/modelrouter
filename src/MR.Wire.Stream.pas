@@ -545,7 +545,7 @@ var
   Choices, Calls: TJSONArray;
   I, J, ToolCallIndex, Slot: Integer;
   ChoiceIndex: Integer;
-  Text, Finish, S: string;
+  Text, FinishReason, S: string;
   Rec: TMRToolCall;
 begin
   Result := True;
@@ -635,9 +635,9 @@ begin
           end;
       end;
 
-      Finish := MRJsonStr(Choice, 'finish_reason');
-      if Finish <> '' then
-        FOpenAIFinishReason := Finish;
+      FinishReason := MRJsonStr(Choice, 'finish_reason');
+      if FinishReason <> '' then
+        FOpenAIFinishReason := FinishReason;
     end;
   finally
     O.Free;

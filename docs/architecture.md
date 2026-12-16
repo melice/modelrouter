@@ -161,7 +161,7 @@ Anthropic：
 | Anthropic `message_stop` | OpenAI `data: [DONE]` | 缺失时由流结束补发 |
 
 - 翻译层会补上协议必需但上游没有显式给出的事件：Anthropic 的 `message_start` / `message_stop`，OpenAI 的首个 `role:"assistant"` chunk 与 `[DONE]`。
-- Anthropic 的 `thinking` / `redacted_thinking` 没有 OpenAI 等价物，翻译时丢弃。
+- Anthropic 的 `thinking` / `redacted_thinking` 没有 OpenAI 等价物，翻译时丢弃；上游的 SSE 注释/心跳行跨协议时也会被忽略。
 - 上游 SSE 内的 `error` 事件会翻译成客户端协议的流式错误对象，然后结束流。
 - 跨协议翻译时，OpenAI → Anthropic 的工具调用参数会在内存中累积到流结束再一次性输出，避免 Anthropic 内容块必须顺序开闭与 OpenAI 多个 tool_call 交错分片的结构冲突。
 
