@@ -112,7 +112,9 @@ begin
 
   if AValue is TJSONString then
   begin
-    AMsg.AddText(TJSONString(AValue).Value);
+    Text := TJSONString(AValue).Value;
+    if Text <> '' then
+      AMsg.AddText(Text);
     Exit;
   end;
 
@@ -128,7 +130,8 @@ begin
       if (PartType = 'text') or (PartType = 'input_text') then
       begin
         Text := MRJsonStr(PartObj, 'text');
-        AMsg.AddText(Text);
+        if Text <> '' then
+          AMsg.AddText(Text);
       end
       else if (PartType = 'image_url') or (PartType = 'input_image') then
       begin
@@ -543,7 +546,10 @@ begin
 
     if Length(AResp.ToolCalls) > 0 then
     begin
-      MsgObj.AddPair('content', TJSONNull.Create);
+      if AResp.Text <> '' then
+        MsgObj.AddPair('content', AResp.Text)
+      else
+        MsgObj.AddPair('content', TJSONNull.Create);
       Calls := TJSONArray.Create;
       MsgObj.AddPair('tool_calls', Calls);
       for I := 0 to High(AResp.ToolCalls) do

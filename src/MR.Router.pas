@@ -257,6 +257,8 @@ begin
       LogObj.AddPair('timeout_ms', TJSONNumber.Create(PerTimeout));
       LogObj.AddPair('attempt', TJSONNumber.Create(Attempts));
       LogObj.AddPair('latency_ms', TJSONNumber.Create(MilliSecondsBetween(Now, AttemptStart)));
+      if not HR.Completed then
+        LogObj.AddPair('error', HR.ErrorMessage);
       FLogger.Info('upstream_attempt', LogObj);
 
       if FLogger.LogBodies then
@@ -466,7 +468,18 @@ begin
       LogObj.AddPair('timeout_ms', TJSONNumber.Create(PerTimeout));
       LogObj.AddPair('attempt', TJSONNumber.Create(Attempts));
       LogObj.AddPair('latency_ms', TJSONNumber.Create(MilliSecondsBetween(Now, AttemptStart)));
+      if StatusCode = 0 then
+        LogObj.AddPair('error', NetErr);
       FLogger.Info('upstream_attempt', LogObj);
+
+      if FLogger.LogBodies and (ErrBody <> '') then
+      begin
+        LogObj := TJSONObject.Create;
+        LogObj.AddPair('plan', RT.Plan.Id);
+        LogObj.AddPair('status', TJSONNumber.Create(StatusCode));
+        LogObj.AddPair('body', ErrBody);
+        FLogger.Debug('upstream_response', LogObj);
+      end;
 
       if StatusCode = 0 then
       begin

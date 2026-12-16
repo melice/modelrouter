@@ -9,6 +9,7 @@
 uses
   System.SysUtils,
   System.IOUtils,
+  System.JSON,
   MR.Types,
   MR.Config,
   MR.Logger,
@@ -41,6 +42,7 @@ var
   Registry: TMRRegistry;
   Router: TMRRouter;
   Server: TMRServer;
+  ErrObj: TJSONObject;
 begin
   Result := 0;
   try
@@ -68,7 +70,9 @@ begin
     begin
       if Logger <> nil then
       begin
-        Logger.Error('fatal', nil);
+        ErrObj := TJSONObject.Create;
+        ErrObj.AddPair('message', E.ClassName + ': ' + E.Message);
+        Logger.Error('fatal', ErrObj);
         WriteLn('启动失败：', E.Message);
       end
       else

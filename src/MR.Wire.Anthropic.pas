@@ -94,7 +94,7 @@ var
   Arr: TJSONArray;
   I: Integer;
   Block, SrcObj, InputObj: TJSONObject;
-  BlockType: string;
+  BlockType, S: string;
   Part: TMRContentPart;
   Sub: TMRMessage;
 begin
@@ -123,7 +123,11 @@ begin
     BlockType := MRJsonStr(Block, 'type');
 
     if BlockType = 'text' then
-      AMsg.AddText(MRJsonStr(Block, 'text'))
+    begin
+      S := MRJsonStr(Block, 'text');
+      if S <> '' then
+        AMsg.AddText(S);
+    end
     else if BlockType = 'image' then
     begin
       SrcObj := MRJsonObj(Block, 'source');

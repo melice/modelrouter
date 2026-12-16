@@ -132,6 +132,8 @@ begin
     Exit;
   Line := TEncoding.UTF8.GetString(FPending);
   SetLength(FPending, 0);
+  if (Line <> '') and (Line[Length(Line)] <> #10) then
+    Line := Line + #10;
   FSink(Line);
 end;
 
@@ -186,11 +188,30 @@ end;
 
 { TMRUpstreamClient }
 
+/// 把响应流内容按 UTF-8 取出；THTTPClient 可能不重置 Position，这里自己复位
+function StreamToUtf8Text(AStream: TStream): string;
+var
+  Bytes: TBytes;
+  Size: Integer;
+begin
+  Result := '';
+  if AStream = nil then
+    Exit;
+  Size := Integer(AStream.Size);
+  if Size <= 0 then
+    Exit;
+  SetLength(Bytes, Size);
+  AStream.Position := 0;
+  AStream.ReadBuffer(Bytes[0], Size);
+  Result := TEncoding.UTF8.GetString(Bytes);
+end;
+
 class function TMRUpstreamClient.PostJson(APlan: TMRPlan; const APath, ABody: string;
   ATimeoutMs: Integer): TMRHttpResult;
 var
   Client: THTTPClient;
   Src: TStringStream;
+  RespStream: TMemoryStream;
   Resp: IHTTPResponse;
 begin
   Result.Completed := False;
@@ -200,6 +221,8 @@ begin
 
   Client := THTTPClient.Create;
   Src := TStringStream.Create(ABody, TEncoding.UTF8);
+  // 显式给出响应流：否则 4xx/5xx 时 THTTPClient 可能直接抛异常而不回传状态码与响应体
+  RespStream := TMemoryStream.Create;
   try
     Client.ConnectionTimeout := ATimeoutMs;
     Client.ResponseTimeout := ATimeoutMs;
@@ -207,21 +230,24 @@ begin
     Client.HandleRedirects := True;
     Src.Position := 0;
     try
-      Resp := Client.Post(APlan.UpstreamUrl(APath), Src, nil,
+      Resp := Client.Post(APlan.UpstreamUrl(APath), Src, RespStream,
         BuildHeaders(APlan, 'application/json'));
       Result.Completed := True;
       Result.StatusCode := Resp.StatusCode;
-      Result.Body := Resp.ContentAsString(TEncoding.UTF8);
+      Result.Body := StreamToUtf8Text(RespStream);
     except
       on E: Exception do
       begin
         Result.Completed := False;
         Result.StatusCode := 0;
+        // 异常前可能已经收到部分响应体，一并带上便于排查
+        Result.Body := StreamToUtf8Text(RespStream);
         Result.ErrorMessage := E.ClassName + ': ' + E.Message;
       end;
     end;
   finally
     Resp := nil;
+    RespStream.Free;
     Src.Free;
     Client.Free;
   end;

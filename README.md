@@ -269,7 +269,7 @@ Anthropic Messages 请求；`system`、`content` 块、`tools`、`tool_result` �
 | `plans[].extra_headers` | 额外请求头（渠道自定义 Header、`anthropic-beta` 等） |
 | `routes[].alias` / `routes[].plans` | 模型别名 → 有序 plan 列表（决定失败转移顺序） |
 
-路由顺序：先按 alias 得到 plan 列表（保持配置顺序），再补上 `plans[].models` 或 `default_model` 声明该模型的 plan（按 `priority` 降序），去重并剔除 disabled。
+路由顺序：先按 alias 得到 plan 列表（保持配置顺序），再补上 `plans[].models` 或 `default_model` 声明该模型的 plan（按 `priority` 降序），去重并剔除 disabled。使用 alias 时建议给每个候选 plan 配好 `default_model`，否则网关会把 alias 原样发给上游。
 
 ---
 
@@ -281,6 +281,7 @@ Anthropic Messages 请求；`system`、`content` 块、`tools`、`tool_result` �
 - 流式未做客户端断连检测，客户端提前断开时上游连接可能继续到超时。
 - `count_tokens`、图片 URL 代理、组织/项目级 header 未支持。
 - 非流式转换统一发 `max_tokens`；只接受 `max_completion_tokens` 的推理模型暂未适配（同协议流式透传是原样转发，不受此限制）。
+- 非流式转换只携带公共字段（model / messages / temperature / top_p / max_tokens / stop / tools / stream），`response_format`、`tool_choice`、`logprobs` 等供应商特有字段不会跨协议传递；同协议流式透传不受影响。
 - `plans[].max_retries` 字段保留但 v0.1 未启用；失败转移由候选 plan 顺序和 `request.max_attempts` 控制。
 - 没有系统托盘 / 单实例 / 开机自启；Ctrl+C 退出时不会优雅关闭正在进行的请求。
 - 日志按天切分但不自动清理。

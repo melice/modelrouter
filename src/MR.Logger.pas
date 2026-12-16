@@ -45,7 +45,7 @@ begin
   S := LowerCase(Trim(AText));
   if S = 'debug' then
     Result := llDebug
-  else if S = 'warn' then
+  else if (S = 'warn') or (S = 'warning') then
     Result := llWarn
   else if S = 'error' then
     Result := llError

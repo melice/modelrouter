@@ -132,7 +132,12 @@ procedure TMRServer.Run;
 begin
   Start;
   WriteLn('按 Enter 停止服务...');
-  ReadLn;
+  try
+    ReadLn;
+  except
+    // 标准输入被重定向/关闭时（脚本或后台启动）ReadLn 会抛 I/O 错误，
+    // 这时退化为依赖进程终止来结束服务
+  end;
   Stop;
   FLogger.Info('server_stopped', nil);
 end;
@@ -393,6 +398,8 @@ begin
     Exit;
   end;
 
+  if Status < 100 then
+    Status := 502;
   SendProtocolError(AResponseInfo, AWire, Status, ErrorType, ErrorMessage);
 end;
 
@@ -413,6 +420,8 @@ begin
     if Path = '' then
       Path := '/';
     Path := LowerCase(Path);
+    while (Length(Path) > 1) and (Path[Length(Path)] = '/') do
+      Delete(Path, Length(Path), 1);
     Wire := WireForPath(Path);
 
     // 本机工具：简单放行 CORS 预检
