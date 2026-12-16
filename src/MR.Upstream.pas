@@ -314,7 +314,10 @@ begin
       end;
     end;
     if Sink.Aborted then
+    begin
       AClientAborted := True;
+      Result := False;
+    end;
   finally
     Resp := nil;
     Client.Free;
