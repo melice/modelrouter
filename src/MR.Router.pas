@@ -1,7 +1,7 @@
 ﻿unit MR.Router;
 
 { 路由编排：选 plan -> 调上游 -> 失败转移 -> 回填统计。
-   非流式请求支持跨协议转换；流式请求仅支持“入口协议 == 上游协议”的透传。 }
+   非流式与流式都支持跨协议转换；流式时同协议原样透传，跨协议逐事件翻译。 }
 
 interface
 
@@ -15,6 +15,8 @@ uses
   MR.Logger,
   MR.Upstream,
   MR.JsonUtil,
+  MR.Sse,
+  MR.Wire.Stream,
   MR.Wire.OpenAI,
   MR.Wire.Anthropic;
 
@@ -44,13 +46,16 @@ type
       AStatus, AAttempts: Integer; const APlanId: string; ALatencyMs: Int64;
       AInputTokens, AOutputTokens: Integer);
     procedure LogPlanSkipped(const APlanId, AReason: string);
+    procedure LogClientGone(const APlanId, AModel: string; AEmitted: Boolean);
   public
     constructor Create(AConfig: TMRConfig; ARegistry: TMRRegistry; ALogger: TMRLogger);
     function Execute(const AReq: TMRRequest): TMRRouteResult;
-    /// 流式透传：AOnChunk 收到的是上游 SSE 的原始行
+    /// 流式执行：AOnChunk 写出客户端 SSE，返回 False 表示客户端已断开；
+    /// 同协议原样转发，跨协议由 MR.Wire.Stream 逐事件翻译
     function ExecuteStream(const AReq: TMRRequest; const ARawBody: string;
       AWire: TMRWireFormat; const AOnChunk: TMRChunkProc;
-      out AStatus: Integer; out AErrorType, AErrorMessage, APlanId: string): Boolean;
+      out AStatus: Integer; out AErrorType, AErrorMessage, APlanId: string;
+      out AClientGone: Boolean): Boolean;
   end;
 
 implementation
@@ -115,6 +120,14 @@ begin
     else
       Result := AUpstreamStatus;
   end;
+end;
+
+/// 判断一行是否属于 SSE 协议字段；非 SSE 行按错误体收集
+function IsSseLine(const ALine: string): Boolean;
+begin
+  Result := ALine.StartsWith('data:') or ALine.StartsWith('event:') or
+    ALine.StartsWith('id:') or ALine.StartsWith('retry:') or
+    ALine.StartsWith(':');
 end;
 
 { TMRRouter }
@@ -183,6 +196,17 @@ begin
   LogObj.AddPair('plan', APlanId);
   LogObj.AddPair('reason', AReason);
   FLogger.Warn('plan_skipped', LogObj);
+end;
+
+procedure TMRRouter.LogClientGone(const APlanId, AModel: string; AEmitted: Boolean);
+var
+  LogObj: TJSONObject;
+begin
+  LogObj := TJSONObject.Create;
+  LogObj.AddPair('plan', APlanId);
+  LogObj.AddPair('model', AModel);
+  LogObj.AddPair('emitted', TJSONBool.Create(AEmitted));
+  FLogger.Info('client_disconnected', LogObj);
 end;
 
 function TMRRouter.Execute(const AReq: TMRRequest): TMRRouteResult;
@@ -331,15 +355,16 @@ end;
 
 function TMRRouter.ExecuteStream(const AReq: TMRRequest; const ARawBody: string;
   AWire: TMRWireFormat; const AOnChunk: TMRChunkProc;
-  out AStatus: Integer; out AErrorType, AErrorMessage, APlanId: string): Boolean;
+  out AStatus: Integer; out AErrorType, AErrorMessage, APlanId: string;
+  out AClientGone: Boolean): Boolean;
 var
   RTs: TArray<TMRPlanRuntime>;
   I, Attempts, Remaining, PerTimeout, StatusCode, LastStatus: Integer;
   Deadline, StartAt, AttemptStart: TDateTime;
   Model, Path, Body, SkipReason, NetErr, Line, ErrBody: string;
   RT: TMRPlanRuntime;
-  Emitted, HasSameWire: Boolean;
-  ChunkSink: TMRChunkProc;
+  Emitted, CrossWire, UpstreamAborted, ClientGone: Boolean;
+  Translator: TMRStreamTranslator;
   LogObj: TJSONObject;
 begin
   Result := False;
@@ -347,6 +372,8 @@ begin
   AErrorType := 'upstream_error';
   AErrorMessage := '';
   APlanId := '';
+  AClientGone := False;
+  ClientGone := False;
   Attempts := 0;
   StartAt := Now;
 
@@ -357,28 +384,6 @@ begin
       AStatus := 404;
       AErrorType := 'model_not_found';
       AErrorMessage := Format('没有启用的 plan 提供模型 "%s"', [AReq.RawModel]);
-      Exit;
-    end;
-
-    HasSameWire := False;
-    for I := 0 to High(RTs) do
-      if (RTs[I] <> nil) and (RTs[I].Plan.Wire = AWire) then
-        HasSameWire := True;
-
-    if not HasSameWire then
-    begin
-      for I := 0 to High(RTs) do
-        if RTs[I] <> nil then
-        begin
-          LogObj := TJSONObject.Create;
-          LogObj.AddPair('plan', RTs[I].Plan.Id);
-          LogObj.AddPair('client_wire', MRWireToText(AWire));
-          LogObj.AddPair('plan_wire', MRWireToText(RTs[I].Plan.Wire));
-          FLogger.Warn('stream_cross_wire_skipped', LogObj);
-        end;
-      AStatus := 400;
-      AErrorType := 'stream_cross_wire_unsupported';
-      AErrorMessage := '该模型的上游 plan 协议与入口协议不同，暂不支持跨协议流式；请改用 stream=false';
       Exit;
     end;
 
@@ -393,17 +398,6 @@ begin
         Continue;
       if Attempts >= FConfig.MaxAttempts then
         Break;
-
-      if RT.Plan.Wire <> AWire then
-      begin
-        // v1 限制：流式只做同协议透传，跨协议请客户端改用 stream=false
-        LogObj := TJSONObject.Create;
-        LogObj.AddPair('plan', RT.Plan.Id);
-        LogObj.AddPair('client_wire', MRWireToText(AWire));
-        LogObj.AddPair('plan_wire', MRWireToText(RT.Plan.Wire));
-        FLogger.Warn('stream_cross_wire_skipped', LogObj);
-        Continue;
-      end;
 
       if not RT.TryAcquire(Now, SkipReason) then
       begin
@@ -427,35 +421,103 @@ begin
       if (PerTimeout <= 0) or (PerTimeout > Remaining) then
         PerTimeout := Remaining;
 
+      CrossWire := RT.Plan.Wire <> AWire;
       Model := UpstreamModelFor(RT.Plan, AReq);
       Path := MRPathForWire(RT.Plan.Wire);
-      Body := PatchModelField(ARawBody, Model);
+      if CrossWire then
+        // 跨协议必须按统一模型重建请求体；同协议保留客户端原始字段
+        Body := BuildBody(RT.Plan, AReq, Model)
+      else
+        Body := PatchModelField(ARawBody, Model);
 
       Emitted := False;
       ErrBody := '';
+      UpstreamAborted := False;
       AttemptStart := Now;
-      ChunkSink := AOnChunk;
+      Translator := nil;
 
-      TMRUpstreamClient.PostStream(RT.Plan, Path, Body, PerTimeout,
-        procedure(const AText: string)
-        begin
-          Line := Trim(AText);
-          if Line = '' then
+      if CrossWire then
+        Translator := TMRStreamTranslator.Create(AWire, RT.Plan.Wire, AReq.RawModel,
+          function(const AText: string): Boolean
           begin
-            if Emitted then
-              ChunkSink(AText);
-          end
-          else if Line.StartsWith('data:') or Line.StartsWith('event:') or
-            Line.StartsWith('id:') or Line.StartsWith('retry:') or
-            Line.StartsWith(':') then
+            if ClientGone then
+            begin
+              Result := False;
+              Exit;
+            end;
+            Result := AOnChunk(AText);
+            if not Result then
+              ClientGone := True;
+          end);
+
+      try
+        TMRUpstreamClient.PostStream(RT.Plan, Path, Body, PerTimeout,
+          function(const AText: string): Boolean
           begin
-            Emitted := True;
-            ChunkSink(AText);
-          end
-          else
-            ErrBody := ErrBody + AText;
-        end,
-        StatusCode, NetErr);
+            if ClientGone then
+            begin
+              Result := False;
+              Exit;
+            end;
+
+            if Translator <> nil then
+            begin
+              Line := Trim(AText);
+              if (Line <> '') and (not IsSseLine(Line)) then
+              begin
+                ErrBody := ErrBody + AText;
+                Result := True;
+                Exit;
+              end;
+              Result := Translator.FeedLine(AText);
+            end
+            else
+            begin
+              Line := Trim(AText);
+              if Line = '' then
+              begin
+                if Emitted then
+                  Result := AOnChunk(AText)
+                else
+                  Result := True;
+              end
+              else if IsSseLine(Line) then
+              begin
+                Emitted := True;
+                Result := AOnChunk(AText);
+              end
+              else
+              begin
+                ErrBody := ErrBody + AText;
+                Result := True;
+              end;
+            end;
+
+            if not Result then
+              ClientGone := True;
+          end,
+          StatusCode, NetErr, UpstreamAborted);
+
+        if (not ClientGone) and (not UpstreamAborted) and
+          (StatusCode >= 200) and (StatusCode <= 299) and (Translator <> nil) then
+          if not Translator.Finish then
+            ClientGone := True;
+
+        if Translator <> nil then
+          Emitted := Translator.Emitted;
+      finally
+        Translator.Free;
+      end;
+
+      if ClientGone or UpstreamAborted then
+      begin
+        AClientGone := True;
+        AStatus := 499;
+        AErrorType := 'client_disconnected';
+        AErrorMessage := '客户端已断开';
+        LogClientGone(RT.Plan.Id, Model, Emitted);
+        Exit;
+      end;
 
       if StatusCode <> 0 then
         LastStatus := StatusCode;

@@ -92,7 +92,7 @@ var
   ConfigPath: string;
 begin
   ConfigPath := ResolveConfigPath(ParamStr(1));
-  WriteLn('modelrouter 0.1 - local llm gateway');
+  WriteLn('modelrouter 0.2 - local llm gateway');
   WriteLn('配置文件：', ConfigPath);
   ExitCode := Run(ConfigPath);
 end.

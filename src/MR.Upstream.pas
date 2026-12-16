@@ -13,12 +13,10 @@ uses
   System.Net.HttpClient,
   System.Net.URLClient,
   MR.Config,
-  MR.Types;
+  MR.Types,
+  MR.Sse;
 
 type
-  /// 收到一行原始 SSE 文本（含行尾换行符）
-  TMRChunkProc = reference to procedure(const AText: string);
-
   TMRHttpResult = record
     Completed: Boolean;   // 是否完成了 HTTP 交换（拿到状态码）
     StatusCode: Integer;  // 0 = 网络层失败
@@ -30,21 +28,27 @@ type
   public
     class function PostJson(APlan: TMRPlan; const APath, ABody: string;
       ATimeoutMs: Integer): TMRHttpResult;
-    /// 返回值表示是否完成 HTTP 交换；ANetworkError 非空表示连接/超时失败
+    /// 返回值表示是否完成 HTTP 交换；ANetworkError 非空表示连接/超时失败；
+    /// AClientAborted=True 表示回调要求停止（客户端已断开），此时不应惩罚 plan
     class function PostStream(APlan: TMRPlan; const APath, ABody: string;
       ATimeoutMs: Integer; const AOnChunk: TMRChunkProc;
-      out AStatusCode: Integer; out ANetworkError: string): Boolean;
+      out AStatusCode: Integer; out ANetworkError: string;
+      out AClientAborted: Boolean): Boolean;
   end;
 
 implementation
 
 type
+  /// 回调返回 False 时用于中止 THTTPClient 读取的内部异常
+  EMRStreamAborted = class(Exception);
+
   /// 逐行切分 SSE 的 TStream 接收器：THTTPClient 边读边 Write
   TMRStreamSink = class(TStream)
   private
     FSink: TMRChunkProc;
     FPending: TBytes;
     FPosition: Int64;
+    FAborted: Boolean;
     procedure Drain;
   public
     constructor Create(const ASink: TMRChunkProc);
@@ -54,6 +58,7 @@ type
     function Write(const Buffer; Count: Longint): Longint; override;
     function Seek(const Offset: Int64; Origin: TSeekOrigin): Int64; override;
     procedure SetSize(const NewSize: Int64); override;
+    property Aborted: Boolean read FAborted;
   end;
 
 constructor TMRStreamSink.Create(const ASink: TMRChunkProc);
@@ -61,6 +66,7 @@ begin
   inherited Create;
   FSink := ASink;
   FPosition := 0;
+  FAborted := False;
 end;
 
 function TMRStreamSink.Read(var Buffer; Count: Longint): Longint;
@@ -110,7 +116,11 @@ begin
     begin
       Line := TEncoding.UTF8.GetString(FPending, Start, I - Start + 1);
       if Assigned(FSink) then
-        FSink(Line);
+        if not FSink(Line) then
+        begin
+          FAborted := True;
+          raise EMRStreamAborted.Create('客户端已断开');
+        end;
       Start := I + 1;
     end;
     Inc(I);
@@ -134,7 +144,11 @@ begin
   SetLength(FPending, 0);
   if (Line <> '') and (Line[Length(Line)] <> #10) then
     Line := Line + #10;
-  FSink(Line);
+  if not FSink(Line) then
+  begin
+    FAborted := True;
+    raise EMRStreamAborted.Create('客户端已断开');
+  end;
 end;
 
 procedure AddOrReplaceHeader(AList: TList<TNameValuePair>;
@@ -226,7 +240,7 @@ begin
   try
     Client.ConnectionTimeout := ATimeoutMs;
     Client.ResponseTimeout := ATimeoutMs;
-    Client.UserAgent := 'modelrouter/0.1';
+    Client.UserAgent := 'modelrouter/0.2';
     Client.HandleRedirects := True;
     Src.Position := 0;
     try
@@ -255,7 +269,8 @@ end;
 
 class function TMRUpstreamClient.PostStream(APlan: TMRPlan; const APath, ABody: string;
   ATimeoutMs: Integer; const AOnChunk: TMRChunkProc;
-  out AStatusCode: Integer; out ANetworkError: string): Boolean;
+  out AStatusCode: Integer; out ANetworkError: string;
+  out AClientAborted: Boolean): Boolean;
 var
   Client: THTTPClient;
   Src: TStringStream;
@@ -265,6 +280,7 @@ begin
   Result := False;
   AStatusCode := 0;
   ANetworkError := '';
+  AClientAborted := False;
 
   Client := THTTPClient.Create;
   Src := TStringStream.Create(ABody, TEncoding.UTF8);
@@ -272,7 +288,7 @@ begin
   try
     Client.ConnectionTimeout := ATimeoutMs;
     Client.ResponseTimeout := ATimeoutMs;
-    Client.UserAgent := 'modelrouter/0.1';
+    Client.UserAgent := 'modelrouter/0.2';
     Client.HandleRedirects := True;
     Src.Position := 0;
     try
@@ -281,15 +297,24 @@ begin
       Result := True;
       AStatusCode := Resp.StatusCode;
       // 上游可能最后一行没有换行（尤其是 JSON 错误体），这里补一次
-      Sink.Flush;
+      if not Sink.Aborted then
+        Sink.Flush;
     except
       on E: Exception do
       begin
         Result := False;
         AStatusCode := 0;
-        ANetworkError := E.ClassName + ': ' + E.Message;
+        if Sink.Aborted then
+        begin
+          AClientAborted := True;
+          ANetworkError := '客户端已断开';
+        end
+        else
+          ANetworkError := E.ClassName + ': ' + E.Message;
       end;
     end;
+    if Sink.Aborted then
+      AClientAborted := True;
   finally
     Resp := nil;
     Client.Free;

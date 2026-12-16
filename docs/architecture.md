@@ -1,4 +1,4 @@
-# modelrouter 架构设计（v0.1）
+# modelrouter 架构设计（v0.2 / M2）
 
 ## 1. 目标与非目标
 
@@ -9,11 +9,10 @@
 3. 路由：按模型/别名选择 plan，失败自动切换，限流与冷却，超时可控。
 4. 可维护：单进程、单配置、模块边界清晰，能在一台 Windows 上跑起来。
 
-**非目标（v0.1 明确不做）**
+**非目标（v0.2 仍然不做）**
 
 - 多用户、多租户、配额计费。
 - 公网部署与高可用；默认只监听 `127.0.0.1`。
-- 跨协议 SSE 实时翻译（第二阶段）。
 - GUI / 安装包 / 服务化。
 
 ---
@@ -138,12 +137,40 @@ Anthropic：
 | 上游 429 | 429（让 agent 自行退避） |
 | 上游 5xx / 连接失败 | 502 |
 
-### 4.4 流式（v0.1 边界）
+### 4.4 流式（M2）
 
-- 支持：入口协议与上游协议相同 → 请求体只替换 `model`，SSE 行原样转发。
-- 不支持：跨协议 → 直接返回协议对应的错误（`stream_cross_wire_unsupported`），提示把 `stream` 设为 `false`。
+**同协议（入口协议 = 上游协议）**
+
+- 请求体只替换 `model`，上游 SSE 行原样转发，保留供应商专有字段与事件。
+- 不做解析，`data:` / `event:` / 注释行都直接写回客户端。
+
+**跨协议（OpenAI ↔ Anthropic）**
+
+- 请求方向：不再复用客户端原始 JSON，而是先用入口协议解析成 `TMRRequest`，再用上游协议重新构造请求体（与已有的非流式跨协议请求转换共用代码）。
+- 响应方向：`MR.Sse` 解析上游事件，`MR.Wire.Stream.TMRStreamTranslator` 逐事件翻译，再由 `MR.Server` 写 chunked 帧。
+
+| 上游事件 | 客户端事件 | 说明 |
+| --- | --- | --- |
+| OpenAI `delta.content` | Anthropic `content_block_delta(text_delta)` | 文本逐块转发 |
+| OpenAI `delta.tool_calls[]` | Anthropic `content_block_start(tool_use)` + `input_json_delta` + `content_block_stop` | 工具参数先缓存，流结束时按顺序整体输出 |
+| OpenAI `finish_reason` | Anthropic `message_delta.stop_reason` | `length→max_tokens`、`tool_calls→tool_use`、其它→`end_turn` |
+| OpenAI `[DONE]` | Anthropic `message_stop` | 缺失时由流结束补发 |
+| Anthropic `content_block(text)` | OpenAI `delta.content` | 文本逐块转发 |
+| Anthropic `content_block(tool_use)` | OpenAI `delta.tool_calls[]` | `input_json_delta` 作为 `function.arguments` 分片 |
+| Anthropic `message_delta.stop_reason` | OpenAI `finish_reason` | `max_tokens→length`、`tool_use→tool_calls`、其它→`stop` |
+| Anthropic `message_stop` | OpenAI `data: [DONE]` | 缺失时由流结束补发 |
+
+- 翻译层会补上协议必需但上游没有显式给出的事件：Anthropic 的 `message_start` / `message_stop`，OpenAI 的首个 `role:"assistant"` chunk 与 `[DONE]`。
+- Anthropic 的 `thinking` / `redacted_thinking` 没有 OpenAI 等价物，翻译时丢弃。
+- 上游 SSE 内的 `error` 事件会翻译成客户端协议的流式错误对象，然后结束流。
+- 跨协议翻译时，OpenAI → Anthropic 的工具调用参数会在内存中累积到流结束再一次性输出，避免 Anthropic 内容块必须顺序开闭与 OpenAI 多个 tool_call 交错分片的结构冲突。
+
+**失败转移与断连**
+
 - 失败转移只在“尚未向客户端写出任何事件”时发生；一旦写出首块，出错只能截断结束。
-- 服务端采用 chunked 帧，手写 `StartSse` / `WriteChunk` / `EndSse`；响应头延迟到第一块数据再发，保证失败时可以回退成普通 JSON 错误。
+- 响应头延迟到第一块数据再发，保证失败时可以回退成普通 JSON 错误。
+- 客户端断连检测：写 chunk 失败或 Indy `Connection.Connected` 变为 False 时，回调返回 False，`TMRUpstreamClient.PostStream` 立即中止上游读取并释放连接；路由层记录 `client_disconnected`，返回状态 499，不惩罚该 plan。
+- 断连只在下一次写客户端或检查连接状态时被发现；如果上游长时间没有输出，仍可能等到上游超时才结束（单线程同步模型，见 §7）。
 
 ---
 
@@ -223,7 +250,7 @@ total_timeout_ms（默认 120s）
 - 预算耗尽即返回 504，不再尝试下一个 plan。
 - 上游超时由 `THTTPClient.ConnectionTimeout/ResponseTimeout` 实现（含连接阶段）。
 - 流式：单次尝试同样受 `plan.timeout_ms` 限制（RTL 的响应超时作用于两次读之间的等待）。
-- 未做客户端断连检测（见 README 已知限制）。
+- 客户端断连后，`PostStream` 通过回调返回值中止读取；但若上游长时间无数据，断连只能等到下一次写入/连接状态检查才被发现。
 
 ---
 
@@ -247,7 +274,7 @@ total_timeout_ms（默认 120s）
 | `upstream_attempt` | plan, wire, model, upstream_status, timeout_ms, attempt |
 | `plan_skipped` | plan, reason（cooldown/rpm_limit/daily_token_limit） |
 | `request_done` | model, ok, status, plan, attempts, latency_ms, input/output_tokens |
-| `stream_cross_wire_skipped` | plan, client_wire, plan_wire |
+| `client_disconnected` | plan, model, emitted（客户端断开时是否有事件已写出） |
 | `auth_failed` / `bad_request` / `unhandled_exception` | — |
 
 - 默认不记录请求/响应体；`log_bodies=true` 仅用于排障，注意含用户内容。
@@ -271,16 +298,19 @@ ModelRouter.dpr
   ├─ MR.Config ── MR.Types, MR.JsonUtil
   ├─ MR.Logger
   ├─ MR.Routing ── MR.Config
+  ├─ MR.Sse ── 仅 RTL
+  ├─ MR.Wire.Stream ── MR.Types, MR.JsonUtil, MR.Sse
   ├─ MR.Router ── MR.Config, MR.Routing, MR.Logger, MR.Upstream,
-  │                MR.Wire.OpenAI, MR.Wire.Anthropic
+  │                MR.Wire.OpenAI, MR.Wire.Anthropic, MR.Wire.Stream
   └─ MR.Server ── MR.Router, MR.Wire.*（只做协议编解码与 HTTP 细节）
 ```
 
 约束：
 
-- `MR.Wire.*` 只依赖 `MR.Types` 与 `MR.JsonUtil`，不感知路由、配置、日志。
+- `MR.Wire.*` 只依赖 `MR.Types`、`MR.JsonUtil` 与 `MR.Sse`，不感知路由、配置、日志。
+- `MR.Wire.Stream` 只做事件翻译，不处理 HTTP 状态码、失败转移或客户端断连。
 - `MR.Router` 不感知 HTTP 细节，只处理内部模型与 plan 选择。
-- `MR.Upstream` 是唯一发出网络请求的单元。
+- `MR.Upstream` 是唯一发出网络请求的单元；`MR.Sse` 是唯一解析 SSE 行的单元。
 
 ---
 
@@ -290,10 +320,12 @@ ModelRouter.dpr
 | --- | --- | --- |
 | `MR.Config` | `TMRConfig.LoadFromFile`、`CandidatesForModel` | 配置不可变；热加载后续再说 |
 | `MR.Routing` | `TMRPlanRuntime.TryAcquire/NoteSuccess/NoteFailure/AddTokens`、`TMRRegistry.Candidates` | 所有方法线程安全 |
-| `MR.Upstream` | `TMRUpstreamClient.PostJson`、`PostStream` | 返回状态而不是抛异常；`StatusCode=0` 表示网络失败 |
+| `MR.Sse` | `TMRSseReader.Feed/Finish`、`MRSseFrame`、`TMRChunkProc` | 行级 SSE 解析/序列化，纯内存 |
+| `MR.Upstream` | `TMRUpstreamClient.PostJson`、`PostStream` | 返回状态而不是抛异常；`StatusCode=0` 表示网络失败；`AClientAborted=True` 表示客户端断开 |
 | `MR.Wire.OpenAI` | `ParseOpenAIChatRequest`、`BuildOpenAIChatRequest`、`ParseOpenAIChatResponse`、`BuildOpenAIChatCompletion`、`BuildOpenAIError` | 纯函数，无状态 |
 | `MR.Wire.Anthropic` | 同上对应 Anthropic 版本 | 纯函数，无状态 |
-| `MR.Router` | `Execute`、`ExecuteStream` | 不写 HTTP；流式通过回调交出原始 SSE 行 |
+| `MR.Wire.Stream` | `TMRStreamTranslator.FeedLine/Finish` | 跨协议 SSE 事件翻译，纯内存 |
+| `MR.Router` | `Execute`、`ExecuteStream` | 不写 HTTP；流式通过回调交出 SSE 文本，并报告客户端是否断开 |
 | `MR.Server` | `Start` / `Stop` / `Run` | 只做端点分发、鉴权、SSE 帧与错误序列化 |
 
 新增一个供应商时只需：配置里加一条 plan（`wire` 选 openai 或 anthropic）。只有当供应商协议不兼容这两者时，才需要新增 `MR.Wire.*` 单元。
@@ -304,7 +336,7 @@ ModelRouter.dpr
 
 | 阶段 | 内容 | 验收 |
 | --- | --- | --- |
-| M1（本次） | 骨架 + 非流式全链路 + 同协议流式透传 | Windows 编译通过，curl 打通两条协议 |
-| M2 | 跨协议 SSE 翻译、客户端断连检测 | Codex/Claude 风格 agent 流式可用 |
+| M1 | 骨架 + 非流式全链路 + 同协议流式透传 | Windows 编译通过，curl 打通两条协议 |
+| M2（本次） | 跨协议 SSE 翻译、客户端断连检测 | Codex/Claude 风格 agent 流式可用 |
 | M3 | SQLite 用量与请求记录、额度校准 | 重启后额度不丢 |
 | M4 | DPAPI 密钥、VCL 托盘外壳、简单管理接口 | 双击即用 |

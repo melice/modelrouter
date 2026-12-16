@@ -294,7 +294,7 @@ var
   ParseOk: Boolean;
   RouteResult: TMRRouteResult;
   Status: Integer;
-  SseStarted: Boolean;
+  SseStarted, ClientGone, RouteClientGone: Boolean;
   ResponseText: string;
   LogObj: TJSONObject;
   LocalContext: TIdContext;
@@ -346,34 +346,76 @@ begin
 
   // 流式：延迟到第一块数据再写 SSE 响应头，这样失败时还能返回普通 JSON 错误
   SseStarted := False;
+  ClientGone := False;
+  RouteClientGone := False;
   LocalContext := AContext;
   LocalResponse := AResponseInfo;
+
+  // 客户端在请求体读完后、开始流式前就已关闭：不必再打上游
+  if not LocalContext.Connection.Connected then
+    Exit;
+
   try
     if FRouter.ExecuteStream(Req, Body, AWire,
-      procedure(const AText: string)
+      function(const AText: string): Boolean
       begin
+        if ClientGone then
+        begin
+          Result := False;
+          Exit;
+        end;
+
+        // Indy 的 Connected 在客户端关闭时可能先于写失败变为 False
+        if not LocalContext.Connection.Connected then
+        begin
+          ClientGone := True;
+          Result := False;
+          Exit;
+        end;
+
         if not SseStarted then
         begin
-          StartSse(LocalContext, LocalResponse);
-          SseStarted := True;
+          try
+            StartSse(LocalContext, LocalResponse);
+            SseStarted := True;
+          except
+            ClientGone := True;
+            Result := False;
+            Exit;
+          end;
         end;
-        WriteChunk(LocalContext, AText);
+
+        try
+          WriteChunk(LocalContext, AText);
+          Result := True;
+        except
+          // 写失败通常意味着客户端已断开；通知路由层停止读取上游
+          ClientGone := True;
+          Result := False;
+        end;
       end,
-      Status, ErrorType, ErrorMessage, PlanId) then
+      Status, ErrorType, ErrorMessage, PlanId, RouteClientGone) then
     begin
+      if RouteClientGone then
+        ClientGone := True;
+      if not ClientGone then
       try
         EndSse(LocalContext);
       except
-        // 客户端可能已断开
+        ClientGone := True;
       end;
       Exit;
     end;
+    if RouteClientGone then
+      ClientGone := True;
   except
     on E: Exception do
     begin
       LogObj := TJSONObject.Create;
       LogObj.AddPair('message', E.ClassName + ': ' + E.Message);
       FLogger.Error('stream_exception', LogObj);
+      if ClientGone then
+        Exit;
       if SseStarted then
       begin
         try
@@ -386,6 +428,9 @@ begin
       raise;
     end;
   end;
+
+  if ClientGone then
+    Exit;
 
   if SseStarted then
   begin
