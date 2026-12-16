@@ -62,6 +62,12 @@ begin
 end;
 
 function JsonTextContent(const AValue: TJSONValue): string;
+var
+  Arr: TJSONArray;
+  I: Integer;
+  Item: TJSONValue;
+  PartObj: TJSONObject;
+  PartType: string;
 begin
   Result := '';
   if AValue = nil then
@@ -70,6 +76,24 @@ begin
     Result := TJSONString(AValue).Value
   else if AValue is TJSONNull then
     Result := ''
+  else if AValue is TJSONArray then
+  begin
+    // 少数兼容渠道会返回 [{type:"text",text:"..."}] 形式
+    Arr := TJSONArray(AValue);
+    for I := 0 to Arr.Count - 1 do
+    begin
+      Item := Arr.Items[I];
+      if Item is TJSONString then
+        Result := Result + TJSONString(Item).Value
+      else if Item is TJSONObject then
+      begin
+        PartObj := TJSONObject(Item);
+        PartType := MRJsonStr(PartObj, 'type');
+        if (PartType = 'text') or (PartType = 'input_text') or (PartType = 'output_text') then
+          Result := Result + MRJsonStr(PartObj, 'text');
+      end;
+    end;
+  end
   else
     Result := AValue.Value;
 end;
@@ -88,7 +112,9 @@ begin
 
   if AValue is TJSONString then
   begin
-    AMsg.AddText(TJSONString(AValue).Value);
+    Text := TJSONString(AValue).Value;
+    if Text <> '' then
+      AMsg.AddText(Text);
     Exit;
   end;
 
@@ -101,10 +127,11 @@ begin
         Continue;
       PartObj := TJSONObject(Parts.Items[I]);
       PartType := MRJsonStr(PartObj, 'type');
-      if PartType = 'text' then
+      if (PartType = 'text') or (PartType = 'input_text') then
       begin
         Text := MRJsonStr(PartObj, 'text');
-        AMsg.AddText(Text);
+        if Text <> '' then
+          AMsg.AddText(Text);
       end
       else if (PartType = 'image_url') or (PartType = 'input_image') then
       begin
@@ -474,8 +501,14 @@ begin
     Usage := MRJsonObj(O, 'usage');
     if Usage <> nil then
     begin
-      AResp.Usage.InputTokens := MRJsonInt(Usage, 'prompt_tokens', 0);
-      AResp.Usage.OutputTokens := MRJsonInt(Usage, 'completion_tokens', 0);
+      if Usage.GetValue('prompt_tokens') <> nil then
+        AResp.Usage.InputTokens := MRJsonInt(Usage, 'prompt_tokens', 0)
+      else
+        AResp.Usage.InputTokens := MRJsonInt(Usage, 'input_tokens', 0);
+      if Usage.GetValue('completion_tokens') <> nil then
+        AResp.Usage.OutputTokens := MRJsonInt(Usage, 'completion_tokens', 0)
+      else
+        AResp.Usage.OutputTokens := MRJsonInt(Usage, 'output_tokens', 0);
     end;
 
     Result := True;
@@ -513,7 +546,10 @@ begin
 
     if Length(AResp.ToolCalls) > 0 then
     begin
-      MsgObj.AddPair('content', TJSONNull.Create);
+      if AResp.Text <> '' then
+        MsgObj.AddPair('content', AResp.Text)
+      else
+        MsgObj.AddPair('content', TJSONNull.Create);
       Calls := TJSONArray.Create;
       MsgObj.AddPair('tool_calls', Calls);
       for I := 0 to High(AResp.ToolCalls) do

@@ -137,17 +137,30 @@ var
   V: TJSONValue;
 begin
   Result := nil;
-  Arr := MRJsonArr(AObj, AName);
-  if Arr = nil then
+  if AObj = nil then
     Exit;
+  V := AObj.GetValue(AName);
+  if V = nil then
+    Exit;
+
+  // 兼容“字符串或字符串数组”两种写法（OpenAI 的 stop 就是典型）
+  if V is TJSONString then
+  begin
+    SetLength(Result, 1);
+    Result[0] := TJSONString(V).Value;
+    Exit;
+  end;
+
+  if not (V is TJSONArray) then
+    Exit;
+  Arr := TJSONArray(V);
   SetLength(Result, Arr.Count);
   for I := 0 to Arr.Count - 1 do
   begin
-    V := Arr.Items[I];
-    if V is TJSONString then
-      Result[I] := TJSONString(V).Value
+    if Arr.Items[I] is TJSONString then
+      Result[I] := TJSONString(Arr.Items[I]).Value
     else
-      Result[I] := V.Value;
+      Result[I] := Arr.Items[I].Value;
   end;
 end;
 

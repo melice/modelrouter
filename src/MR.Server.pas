@@ -58,6 +58,15 @@ type
 
 implementation
 
+/// 根据入口路径选择错误响应协议：Anthropic 端点返回 Anthropic 错误结构
+function WireForPath(const APath: string): TMRWireFormat;
+begin
+  if APath.StartsWith('/v1/messages') then
+    Result := wfAnthropic
+  else
+    Result := wfOpenAI;
+end;
+
 constructor TMRServer.Create(AConfig: TMRConfig; ARegistry: TMRRegistry;
   ARouter: TMRRouter; ALogger: TMRLogger);
 begin
@@ -87,8 +96,8 @@ begin
     IP := FConfig.Host;
     Port := FConfig.Port;
   end;
+  // Indy 中 GET/POST/HEAD 都走 OnCommandGet，其它方法走 OnCommandOther
   FServer.OnCommandGet := HandleRequest;
-  FServer.OnCommandPost := HandleRequest;
   FServer.OnCommandOther := HandleRequest;
   FServer.Active := True;
 
@@ -100,7 +109,7 @@ begin
   WriteLn('modelrouter 已启动：http://', FConfig.Host, ':', FConfig.Port);
   WriteLn('  OpenAI    : POST /v1/chat/completions, GET /v1/models');
   WriteLn('  Anthropic : POST /v1/messages');
-  if FConfig.ClientApiKey = '' then
+  if Trim(FConfig.ClientApiKey) = '' then
     WriteLn('  鉴权      : 未启用（仅建议监听 127.0.0.1）')
   else
     WriteLn('  鉴权      : 需要 Bearer / x-api-key');
@@ -123,7 +132,12 @@ procedure TMRServer.Run;
 begin
   Start;
   WriteLn('按 Enter 停止服务...');
-  ReadLn;
+  try
+    ReadLn;
+  except
+    // 标准输入被重定向/关闭时（脚本或后台启动）ReadLn 会抛 I/O 错误，
+    // 这时退化为依赖进程终止来结束服务
+  end;
   Stop;
   FLogger.Info('server_stopped', nil);
 end;
@@ -142,12 +156,12 @@ begin
 
   Auth := HeaderValue(ARequestInfo, 'Authorization');
   Key := '';
-  if Auth.StartsWith('Bearer ') then
+  if (Length(Auth) >= 7) and SameText(Copy(Auth, 1, 7), 'Bearer ') then
     Key := Trim(Copy(Auth, 8, MaxInt));
   if Key = '' then
     Key := HeaderValue(ARequestInfo, 'x-api-key');
 
-  Result := Key = FConfig.ClientApiKey;
+  Result := Key = Trim(FConfig.ClientApiKey);
 end;
 
 function TMRServer.ReadBody(ARequestInfo: TIdHTTPRequestInfo): string;
@@ -165,11 +179,16 @@ begin
   SetLength(Bytes, Size);
   ARequestInfo.PostStream.ReadBuffer(Bytes[0], Size);
   Result := TEncoding.UTF8.GetString(Bytes);
+  // 少数客户端会带 UTF-8 BOM，System.JSON 不认
+  if (Length(Result) > 0) and (Result[1] = #$FEFF) then
+    Delete(Result, 1, 1);
 end;
 
 procedure TMRServer.SendJson(AResponseInfo: TIdHTTPResponseInfo; AStatus: Integer;
   const AJson: string);
 begin
+  if AResponseInfo.HeaderHasBeenWritten then
+    Exit;
   AResponseInfo.ResponseNo := AStatus;
   AResponseInfo.ContentType := 'application/json';
   AResponseInfo.CharSet := 'utf-8';
@@ -196,26 +215,27 @@ begin
   AResponseInfo.ContentLength := -1;
   AResponseInfo.TransferEncoding := 'chunked';
   AResponseInfo.WriteHeader;
-  AContext.Connection.IOHandler.WriteBufferClear;
 end;
 
 procedure TMRServer.WriteChunk(AContext: TIdContext; const AData: string);
 var
-  Bytes: TBytes;
+  Size: Integer;
 begin
   if AData = '' then
     Exit;
-  Bytes := TEncoding.UTF8.GetBytes(AData);
-  AContext.Connection.IOHandler.Write(IntToHex(Length(Bytes), 1) + #13#10);
-  AContext.Connection.IOHandler.Write(TIdBytes(Bytes));
+  Size := TEncoding.UTF8.GetByteCount(AData);
+  if Size = 0 then
+    Exit;
+  AContext.Connection.IOHandler.Write(IntToHex(Size, 1) + #13#10);
+  AContext.Connection.IOHandler.Write(AData, IndyTextEncoding_UTF8);
   AContext.Connection.IOHandler.Write(#13#10);
-  AContext.Connection.IOHandler.Flush;
+  AContext.Connection.IOHandler.WriteBufferFlush;
 end;
 
 procedure TMRServer.EndSse(AContext: TIdContext);
 begin
   AContext.Connection.IOHandler.Write('0' + #13#10 + #13#10);
-  AContext.Connection.IOHandler.Flush;
+  AContext.Connection.IOHandler.WriteBufferFlush;
 end;
 
 procedure TMRServer.HandleModels(AContext: TIdContext; ARequestInfo: TIdHTTPRequestInfo;
@@ -272,17 +292,27 @@ var
   Body, ParseErr, ErrorType, ErrorMessage, PlanId: string;
   Req: TMRRequest;
   ParseOk: Boolean;
-  Result0: TMRRouteResult;
+  RouteResult: TMRRouteResult;
   Status: Integer;
   SseStarted: Boolean;
   ResponseText: string;
-  Started: TDateTime;
+  LogObj: TJSONObject;
+  LocalContext: TIdContext;
+  LocalResponse: TIdHTTPResponseInfo;
 begin
   Body := ReadBody(ARequestInfo);
   if Trim(Body) = '' then
   begin
     SendProtocolError(AResponseInfo, AWire, 400, 'invalid_request_error', '请求体为空');
     Exit;
+  end;
+
+  if FLogger.LogBodies then
+  begin
+    LogObj := TJSONObject.Create;
+    LogObj.AddPair('path', ARequestInfo.Document);
+    LogObj.AddPair('body', Body);
+    FLogger.Debug('request_body', LogObj);
   end;
 
   if AWire = wfAnthropic then
@@ -297,50 +327,79 @@ begin
     Exit;
   end;
 
-  Started := Now;
-
   if not Req.Stream then
   begin
-    Result0 := FRouter.Execute(Req);
-    if Result0.Ok then
+    RouteResult := FRouter.Execute(Req);
+    if RouteResult.Ok then
     begin
       if AWire = wfAnthropic then
-        ResponseText := BuildAnthropicMessageResponse(Result0.Response, Req.RawModel)
+        ResponseText := BuildAnthropicMessageResponse(RouteResult.Response, Req.RawModel)
       else
-        ResponseText := BuildOpenAIChatCompletion(Result0.Response, Req.RawModel);
+        ResponseText := BuildOpenAIChatCompletion(RouteResult.Response, Req.RawModel);
       SendJson(AResponseInfo, 200, ResponseText);
     end
     else
-      SendProtocolError(AResponseInfo, AWire, Result0.ErrorStatus,
-        Result0.ErrorType, Result0.ErrorMessage);
+      SendProtocolError(AResponseInfo, AWire, RouteResult.ErrorStatus,
+        RouteResult.ErrorType, RouteResult.ErrorMessage);
     Exit;
   end;
 
   // 流式：延迟到第一块数据再写 SSE 响应头，这样失败时还能返回普通 JSON 错误
   SseStarted := False;
-  if FRouter.ExecuteStream(Req, Body, AWire,
-    procedure(const AText: string)
-    begin
-      if not SseStarted then
+  LocalContext := AContext;
+  LocalResponse := AResponseInfo;
+  try
+    if FRouter.ExecuteStream(Req, Body, AWire,
+      procedure(const AText: string)
       begin
-        SseStarted := True;
-        StartSse(AContext, AResponseInfo);
+        if not SseStarted then
+        begin
+          StartSse(LocalContext, LocalResponse);
+          SseStarted := True;
+        end;
+        WriteChunk(LocalContext, AText);
+      end,
+      Status, ErrorType, ErrorMessage, PlanId) then
+    begin
+      try
+        EndSse(LocalContext);
+      except
+        // 客户端可能已断开
       end;
-      WriteChunk(AContext, AText);
-    end,
-    Status, ErrorType, ErrorMessage, PlanId) then
-  begin
-    EndSse(AContext);
-    Exit;
+      Exit;
+    end;
+  except
+    on E: Exception do
+    begin
+      LogObj := TJSONObject.Create;
+      LogObj.AddPair('message', E.ClassName + ': ' + E.Message);
+      FLogger.Error('stream_exception', LogObj);
+      if SseStarted then
+      begin
+        try
+          EndSse(LocalContext);
+        except
+          // 客户端可能已断开
+        end;
+        Exit;
+      end;
+      raise;
+    end;
   end;
 
   if SseStarted then
   begin
     // 已经发出部分事件，只能结束流
-    EndSse(AContext);
+    try
+      EndSse(LocalContext);
+    except
+      // 客户端可能已断开
+    end;
     Exit;
   end;
 
+  if Status < 100 then
+    Status := 502;
   SendProtocolError(AResponseInfo, AWire, Status, ErrorType, ErrorMessage);
 end;
 
@@ -350,7 +409,9 @@ var
   Path: string;
   P: Integer;
   Body: TJSONObject;
+  Wire: TMRWireFormat;
 begin
+  Wire := wfOpenAI;
   try
     Path := ARequestInfo.Document;
     P := Pos('?', Path);
@@ -359,6 +420,9 @@ begin
     if Path = '' then
       Path := '/';
     Path := LowerCase(Path);
+    while (Length(Path) > 1) and (Path[Length(Path)] = '/') do
+      Delete(Path, Length(Path), 1);
+    Wire := WireForPath(Path);
 
     // 本机工具：简单放行 CORS 预检
     if SameText(ARequestInfo.Command, 'OPTIONS') then
@@ -373,17 +437,20 @@ begin
     if Path = '/health' then
     begin
       Body := TJSONObject.Create;
-      Body.AddPair('status', 'ok');
-      Body.AddPair('plans', TJSONNumber.Create(FRegistry.PlanCount));
-      SendJson(AResponseInfo, 200, Body.ToJSON);
-      Body.Free;
+      try
+        Body.AddPair('status', 'ok');
+        Body.AddPair('plans', TJSONNumber.Create(FRegistry.PlanCount));
+        SendJson(AResponseInfo, 200, Body.ToJSON);
+      finally
+        Body.Free;
+      end;
       Exit;
     end;
 
     if not Authorized(ARequestInfo) then
     begin
       FLogger.Warn('auth_failed', nil);
-      SendProtocolError(AResponseInfo, wfOpenAI, 401, 'authentication_error',
+      SendProtocolError(AResponseInfo, Wire, 401, 'authentication_error',
         '本地访问密钥无效');
       Exit;
     end;
@@ -398,14 +465,18 @@ begin
       SendProtocolError(AResponseInfo, wfAnthropic, 501, 'not_implemented',
         'count_tokens 尚未实现')
     else
-      SendProtocolError(AResponseInfo, wfOpenAI, 404, 'not_found_error',
+      SendProtocolError(AResponseInfo, Wire, 404, 'not_found_error',
         '未知端点：' + Path);
   except
     on E: Exception do
     begin
-      FLogger.Error('unhandled_exception', TJSONObject.Create);
+      Body := TJSONObject.Create;
+      Body.AddPair('message', E.ClassName + ': ' + E.Message);
+      FLogger.Error('unhandled_exception', Body);
+      // 已经进入 SSE 响应时不能再写 JSON，交给流式分支收尾
+      if not AResponseInfo.HeaderHasBeenWritten then
       try
-        SendProtocolError(AResponseInfo, wfOpenAI, 500, 'api_error',
+        SendProtocolError(AResponseInfo, Wire, 500, 'api_error',
           '网关内部错误：' + E.Message);
       except
         // 连接可能已断开

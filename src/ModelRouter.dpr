@@ -9,6 +9,7 @@
 uses
   System.SysUtils,
   System.IOUtils,
+  System.JSON,
   MR.Types,
   MR.Config,
   MR.Logger,
@@ -34,26 +35,23 @@ begin
   Result := ExpandFileName('config.json');
 end;
 
+function Run(const AConfigPath: string): Integer;
 var
-  ConfigPath: string;
   Config: TMRConfig;
   Logger: TMRLogger;
   Registry: TMRRegistry;
   Router: TMRRouter;
   Server: TMRServer;
+  ErrObj: TJSONObject;
 begin
-  WriteLn('modelrouter 0.1 - local llm gateway');
-  ConfigPath := ResolveConfigPath(ParamStr(1));
-  WriteLn('配置文件：', ConfigPath);
-
+  Result := 0;
   try
-    Config := TMRConfig.LoadFromFile(ConfigPath);
+    Config := TMRConfig.LoadFromFile(AConfigPath);
   except
     on E: Exception do
     begin
       WriteLn('配置加载失败：', E.Message);
-      ExitCode := 2;
-      Exit;
+      Exit(2);
     end;
   end;
 
@@ -71,9 +69,15 @@ begin
     on E: Exception do
     begin
       if Logger <> nil then
-        Logger.Error('fatal', nil);
-      WriteLn('启动失败：', E.Message);
-      ExitCode := 1;
+      begin
+        ErrObj := TJSONObject.Create;
+        ErrObj.AddPair('message', E.ClassName + ': ' + E.Message);
+        Logger.Error('fatal', ErrObj);
+        WriteLn('启动失败：', E.Message);
+      end
+      else
+        WriteLn('启动失败：', E.Message);
+      Result := 1;
     end;
   end;
 
@@ -82,4 +86,13 @@ begin
   Registry.Free;
   Logger.Free;
   Config.Free;
+end;
+
+var
+  ConfigPath: string;
+begin
+  ConfigPath := ResolveConfigPath(ParamStr(1));
+  WriteLn('modelrouter 0.1 - local llm gateway');
+  WriteLn('配置文件：', ConfigPath);
+  ExitCode := Run(ConfigPath);
 end.

@@ -45,7 +45,7 @@ begin
   S := LowerCase(Trim(AText));
   if S = 'debug' then
     Result := llDebug
-  else if S = 'warn' then
+  else if (S = 'warn') or (S = 'warning') then
     Result := llWarn
   else if S = 'error' then
     Result := llError
@@ -123,7 +123,8 @@ begin
   LevelText := MRLevelToText(ALevel);
   Line := TJSONObject.Create;
   try
-    Line.AddPair('ts', FormatDateTime('yyyy-mm-dd"T"hh:nn:ss.zzz', Now));
+    Line.AddPair('ts', FormatDateTime('yyyy-mm-dd', Now) + 'T' +
+      FormatDateTime('hh:nn:ss.zzz', Now));
     Line.AddPair('level', LevelText);
     Line.AddPair('event', AEvent);
     if AData <> nil then
@@ -137,7 +138,11 @@ begin
 
   FLock.Enter;
   try
-    WriteLn(FormatDateTime('hh:nn:ss.zzz', Now), ' [', LevelText, '] ', AEvent, ' ', Text);
+    try
+      WriteLn(FormatDateTime('hh:nn:ss.zzz', Now), ' [', LevelText, '] ', AEvent, ' ', Text);
+    except
+      // 控制台不可写时不影响请求
+    end;
     if FDir <> '' then
     begin
       FilePath := TPath.Combine(FDir, 'modelrouter-' + FormatDateTime('yyyy-mm-dd', Now) + '.jsonl');

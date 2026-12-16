@@ -2,7 +2,7 @@
 
 本地大模型网关（Windows / Delphi）。把你在不同渠道购买的 coding plan（账号、密钥、端点、额度）登记到一个配置文件里，在本机暴露成 **OpenAI 兼容** 与 **Anthropic 兼容** 接口，供本地 agent 直接调用；网关负责选 plan、失败转移、限流和日志。
 
-当前版本：**v0.1 骨架**（可在 Windows 上编译运行的源码 + 设计文档，接口契约已确定）。
+当前版本：**v0.1**（Delphi 12 控制台程序，单配置、无第三方依赖）。
 
 ---
 
@@ -12,18 +12,18 @@
 | --- | --- |
 | 登记 coding plan（供应商 / 端点 / 密钥 / 模型 / 优先级 / 限流 / 启用） | 已实现（JSON 配置） |
 | `GET /v1/models` | 已实现 |
-| `POST /v1/chat/completions`（OpenAI 兼容入口） | 已实现（非流式） |
-| `POST /v1/messages`（Anthropic 兼容入口） | 已实现（非流式） |
-| 两套协议之间的请求/响应/错误码转换 | 已实现（非流式） |
-| 按 alias 路由 + 优先级 + 失败转移 + 冷却 | 已实现 |
+| `POST /v1/chat/completions`（OpenAI 兼容入口） | 已实现 |
+| `POST /v1/messages`（Anthropic 兼容入口） | 已实现 |
+| 两套协议之间的请求 / 响应 / 错误码转换 | 已实现（非流式） |
+| 按 alias 顺序 + priority 路由、失败转移、冷却 | 已实现 |
 | 每 plan 的 RPM 限流、每日 token 上限 | 已实现（内存计数，重启清零） |
 | 总超时预算 + 单次尝试超时 | 已实现 |
-| 结构化日志（控制台 + JSONL 按天滚动） | 已实现 |
+| 结构化日志（控制台 + 按天 JSONL） | 已实现 |
 | SSE 流式输出 | **仅同协议透传**（入口协议 = 上游协议）；跨协议流式不支持 |
 | `POST /v1/messages/count_tokens` | 未实现（返回 501） |
 | 用量持久化（SQLite）、GUI 托盘 | 未实现（计划中） |
 
-> 流式限制的原因：OpenAI 的 `chat.completion.chunk` 与 Anthropic 的 `message_start/content_block_delta` 事件模型不同，逐事件翻译属于第二阶段的独立工作；v0.1 先保证非流式全链路可用。
+> 流式限制的原因：OpenAI 的 `chat.completion.chunk` 与 Anthropic 的 `message_start/content_block_delta` 事件模型不同，逐事件翻译属于第二阶段的独立工作；v0.1 先保证非流式全链路和同协议流式可用。跨协议流式会返回 400 `stream_cross_wire_unsupported`，提示客户端改用 `stream=false`。
 
 ---
 
@@ -31,13 +31,15 @@
 
 | 关注点 | 选择 | 理由 |
 | --- | --- | --- |
-| 语言 / IDE | Delphi 12 Athens（Object Pascal），Win32 + Win64 | 用户指定；RTL 自带所需能力，无第三方依赖 |
-| 程序形态 | 控制台程序（`{$APPTYPE CONSOLE}`） | 自用工具，日志直观、易调试；后续可加 VCL 外壳 |
-| 本地 HTTP 服务 | Indy `TIdHTTPServer`（RAD Studio 自带） | 零安装依赖；每连接一线程，够用 |
-| 上游 HTTP 客户端 | RTL `System.Net.HttpClient.THTTPClient` | Windows 走系统 TLS，不需要随包分发 OpenSSL DLL |
+| 语言 / IDE | Delphi 12 Athens（Object Pascal），Win32 + Win64 | 只用 RTL + Indy，无第三方包 |
+| 程序形态 | 控制台程序（`{$APPTYPE CONSOLE}`） | 自用工具，日志直观、易调试 |
+| 本地 HTTP 服务 | Indy `TIdHTTPServer`（RAD Studio 自带） | 零安装依赖；每连接一线程 |
+| 上游 HTTP 客户端 | RTL `System.Net.HttpClient.THTTPClient` | Windows 走系统 TLS，不需要分发 OpenSSL DLL |
 | JSON | `System.JSON` | RTL 自带 |
-| 存储 | 单个 `config.json` | 自用场景 plan 数量少，改配置即生效；后续再引入 SQLite 记录用量 |
+| 存储 | 单个 `config.json` | 自用场景 plan 数量少，改配置重启即生效 |
 | 并发模型 | Indy 连接线程 + 每请求同步调用上游 | 逻辑简单、可预测；超时由客户端库保证 |
+
+默认监听 `127.0.0.1:8787`，默认本地访问密钥 `local-dev-key`。这两项都可以在 `config.json` 的 `server` 段修改；把 `client_api_key` 设为空字符串会关闭本地鉴权（不建议在非回环地址上这样做，配置加载时会拒绝“非回环 + 空密钥”的组合）。
 
 ---
 
@@ -71,63 +73,167 @@ modelrouter/
 
 ## 4. 在 Windows 上编译运行
 
-1. 安装 RAD Studio / Delphi 12（Indy 组件包随 IDE 安装，默认已注册）。
+### 4.1 准备
+
+1. 安装 RAD Studio / Delphi 12（Community 版即可；Indy 组件随 IDE 安装）。
 2. 复制配置并填密钥：
 
    ```bat
    copy config.example.json config.json
    ```
 
-3. 打开 `src\ModelRouter.dpr` → 选择 Win32 或 Win64 → Build。
-   或用命令行（需已执行 `rsvars.bat` 初始化环境）：
+3. 编辑 `config.json`，至少把 `plans[].base_url`、`plans[].api_key`、`plans[].models` 改成你实际购买的渠道信息。
 
-   ```bat
-   call "C:\Program Files (x86)\Embarcadero\Studio\23.0\bin\rsvars.bat"
-   dcc32 -B -E"bin" -U"src" src\ModelRouter.dpr
-   ```
+### 4.2 用 IDE 编译（推荐）
 
-4. 运行：
+1. 打开 `src\ModelRouter.dpr`。
+2. 选择 `Win32` 或 `Win64`。
+3. `Build`。
+4. 把生成的 `ModelRouter.exe` 和 `config.json` 放在同一目录，双击运行；或在命令行执行：
 
    ```bat
    ModelRouter.exe config.json
    ```
 
-   不带参数时依次查找当前目录、exe 同目录的 `config.json`。
+   不带参数时依次查找当前目录、exe 同目录下的 `config.json`。
 
-5. 自测：
+### 4.3 用命令行编译
 
-   ```bat
-   curl http://127.0.0.1:8787/health
-   curl http://127.0.0.1:8787/v1/models -H "Authorization: Bearer local-dev-key"
-   curl http://127.0.0.1:8787/v1/chat/completions ^
-     -H "Authorization: Bearer local-dev-key" ^
-     -H "Content-Type: application/json" ^
-     -d "{\"model\":\"gpt-4.1\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}"
-   ```
+先初始化 Delphi 环境（路径按你的安装版本调整）：
+
+```bat
+call "C:\Program Files (x86)\Embarcadero\Studio\23.0\bin\rsvars.bat"
+if not exist bin mkdir bin
+dcc32 -B -E"bin" -U"src" src\ModelRouter.dpr
+```
+
+`-E"bin"` 是 exe 输出目录，`-U"src"` 是单元搜索目录。Indy 的 DCU 随 IDE 安装在 Delphi 的库路径中；如果命令行提示找不到 `IdHTTPServer`，请改用 IDE 构建，或在 `-U` 后追加类似 `"C:\Program Files (x86)\Embarcadero\Studio\23.0\lib\Win32\release"` 的路径。
+
+### 4.4 编译说明
+
+本仓库的代码是在 Linux 沙箱中编写的，**沙箱没有 Delphi 编译器，因此没有做过真实编译**。已经按 Delphi 12 + Indy 10.6 的公开 API 做了静态核对（例如 `TIdHTTPServer` 的 GET/POST 都走 `OnCommandGet`、`TIdHTTPResponseInfo.TransferEncoding`、`TIdIOHandler.WriteBufferFlush`），但不同 Delphi 小版本仍可能存在差异。首次编译如果报错，优先检查：
+
+- Indy 单元搜索路径是否正确（见 4.3）。
+- IDE 如果启用了 “Link with runtime packages”，需要在 Project Options → Packages 中勾选 `IndyCore`、`IndySystem`、`IndyProtocols`；或者取消运行时包，改为静态链接。
+- `System.Net.HttpClient` 是否可用（Delphi 10.2+ 自带）。
+- 项目是否误用了 12 专有语法（本仓库没有）。
 
 ---
 
-## 5. 接口
+## 5. 自测 / 验证步骤
+
+以下命令假设服务监听 `127.0.0.1:8787`、本地密钥为默认的 `local-dev-key`。Windows `cmd` 里 `curl` 的续行符是 `^`；PowerShell 请把 `^` 换成反引号，或写成一行。
+
+### 5.1 健康检查与模型列表
+
+```bat
+curl http://127.0.0.1:8787/health
+curl -H "Authorization: Bearer local-dev-key" http://127.0.0.1:8787/v1/models
+```
+
+预期：`/health` 返回 `{"status":"ok","plans":N}`；`/v1/models` 返回所有启用 plan 声明过的模型名（去重）。
+
+### 5.2 OpenAI 入口，非流式
+
+```bat
+curl http://127.0.0.1:8787/v1/chat/completions ^
+  -H "Authorization: Bearer local-dev-key" ^
+  -H "Content-Type: application/json" ^
+  -d "{\"model\":\"coding-default\",\"messages\":[{\"role\":\"user\",\"content\":\"用一句话介绍你自己\"}]}"
+```
+
+`model` 可以是 plan 里声明的模型名，也可以是 `routes[].alias`。无论上游是 OpenAI 兼容还是 Anthropic，返回都是 OpenAI `chat.completion` 格式。
+
+### 5.3 Anthropic 入口，非流式
+
+```bat
+curl http://127.0.0.1:8787/v1/messages ^
+  -H "x-api-key: local-dev-key" ^
+  -H "anthropic-version: 2023-06-01" ^
+  -H "Content-Type: application/json" ^
+  -d "{\"model\":\"coding-default\",\"max_tokens\":256,\"messages\":[{\"role\":\"user\",\"content\":\"用一句话介绍你自己\"}]}"
+```
+
+返回 Anthropic `message` 格式。`system`、内容块、`tools`、`tool_result` 都会在转换层处理。
+
+### 5.4 同协议流式透传
+
+OpenAI 入口 → OpenAI 兼容上游：
+
+```bat
+curl -N http://127.0.0.1:8787/v1/chat/completions ^
+  -H "Authorization: Bearer local-dev-key" ^
+  -H "Content-Type: application/json" ^
+  -d "{\"model\":\"gpt-4.1\",\"stream\":true,\"messages\":[{\"role\":\"user\",\"content\":\"数到 5\"}]}"
+```
+
+Anthropic 入口 → Anthropic 上游：
+
+```bat
+curl -N http://127.0.0.1:8787/v1/messages ^
+  -H "x-api-key: local-dev-key" ^
+  -H "anthropic-version: 2023-06-01" ^
+  -H "Content-Type: application/json" ^
+  -d "{\"model\":\"claude-sonnet-4-5\",\"max_tokens\":256,\"stream\":true,\"messages\":[{\"role\":\"user\",\"content\":\"数到 5\"}]}"
+```
+
+`curl -N` 关闭缓冲，应能看到 `data:` / `event:` 事件逐步到达。
+
+### 5.5 跨协议流式应被拒绝
+
+用一个只有 OpenAI 兼容 plan 提供的模型，走 Anthropic 入口并开启流式：
+
+```bat
+curl -i http://127.0.0.1:8787/v1/messages ^
+  -H "x-api-key: local-dev-key" ^
+  -H "Content-Type: application/json" ^
+  -d "{\"model\":\"gpt-4.1\",\"max_tokens\":64,\"stream\":true,\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}"
+```
+
+预期：HTTP 400，错误码 `stream_cross_wire_unsupported`，不会向上游发请求。
+
+### 5.6 失败转移
+
+1. 在 `config.json` 里给同一个 alias 配两个 plan，把第一个 plan 的 `base_url` 改成不可达地址（例如 `http://127.0.0.1:9/v1`），第二个保持可用。
+2. 用这个 alias 发一次非流式请求。
+3. 预期：客户端仍拿到第二个 plan 的响应；`logs/modelrouter-*.jsonl` 里能看到第一个 plan 的 `upstream_attempt`（状态 0/连接失败）和 `request_done`（`plan` 为第二个 plan）。
+
+### 5.7 鉴权
+
+```bat
+curl -i -H "Authorization: Bearer wrong-key" http://127.0.0.1:8787/v1/models
+```
+
+预期：HTTP 401。`/v1/messages` 的 401 会使用 Anthropic 错误结构。
+
+### 5.8 日志检查
+
+```bat
+type logs\modelrouter-2026-12-16.jsonl
+```
+
+每次请求结束应有一条 `request_done`，包含 `model`、`ok`、`status`、`plan`、`attempts`、`latency_ms`、`input_tokens`、`output_tokens`。token 用量只出现在这一条事件里；`upstream_attempt` 只记录状态码和耗时，不记录密钥。
+
+---
+
+## 6. 接口
 
 ### 鉴权
 
-`server.client_api_key` 为空表示不校验（只建议监听 `127.0.0.1`）。非空时接受：
+`server.client_api_key` 非空时，接受：
 
 - `Authorization: Bearer <key>`（OpenAI 风格）
 - `x-api-key: <key>`（Anthropic 风格）
 
+`/health` 不需要鉴权，方便本机探活。其余端点均校验。
+
 ### `GET /v1/models`
 
-列出所有启用 plan 声明的模型名（去重），OpenAI 列表格式。
+列出所有启用 plan 声明的模型名（`default_model` + `models[]`，去重），OpenAI 列表格式。
 
 ### `POST /v1/chat/completions`
 
-OpenAI Chat Completions 请求；`model` 可以是：
-
-- plan 里声明的模型名（如 `gpt-4.1`），或
-- `routes` 里的 alias（如 `coding-default`）。
-
-无论上游是 OpenAI 兼容还是 Anthropic，请求/响应都按 OpenAI 格式收发（非流式）。
+OpenAI Chat Completions 请求；`model` 可以是 plan 里声明的模型名，或 `routes` 里的 alias。上游无论 OpenAI 兼容还是 Anthropic，非流式请求/响应都按 OpenAI 格式收发。
 
 ### `POST /v1/messages`
 
@@ -141,55 +247,51 @@ Anthropic Messages 请求；`system`、`content` 块、`tools`、`tool_result` �
 
 ---
 
-## 6. 配置说明
+## 7. 配置说明
 
 | 字段 | 含义 |
 | --- | --- |
 | `server.host` / `server.port` | 监听地址，默认 `127.0.0.1:8787` |
 | `server.max_threads` | 并发连接上限 |
-| `server.client_api_key` | 本地访问密钥，留空则不校验 |
-| `logging.dir` / `level` / `log_bodies` | 日志目录、级别（debug/info/warn/error）、是否记录请求/响应体（默认关，含隐私） |
-| `request.total_timeout_ms` | 单次客户端请求的总时间预算（含所有重试） |
+| `server.client_api_key` | 本地访问密钥；缺省 `local-dev-key`，显式设为 `""` 可关闭校验 |
+| `logging.dir` / `level` / `log_bodies` | 日志目录、级别（debug/info/warn/error）、是否记录请求/响应体（需 `level=debug`，默认关，含隐私） |
+| `request.total_timeout_ms` | 单次客户端请求的总时间预算（含所有尝试） |
 | `request.max_attempts` | 单次客户端请求最多尝试几个 plan |
 | `plans[].id` | 唯一标识 |
 | `plans[].wire` | `openai` 或 `anthropic`，决定上行协议与鉴权头 |
 | `plans[].base_url` | **必须自带版本前缀**，如 `https://api.openai.com/v1`、`https://api.anthropic.com/v1` |
 | `plans[].api_key` | 上游密钥（明文存储，见“已知限制”） |
-| `plans[].default_model` | 该 plan 实际调用的模型名；为空则用客户端请求的 model |
+| `plans[].default_model` | 该 plan 在 alias 路由下实际调用的模型名；客户端直接写模型名且 plan 声明支持时优先用客户端的模型名 |
 | `plans[].models` | 该 plan 能提供的模型名（用于按模型路由和 `/v1/models`） |
-| `plans[].priority` | 越大越优先 |
-| `plans[].timeout_ms` | 单次上游尝试超时 |
+| `plans[].priority` | 越大越优先（没有 alias 时按此排序） |
+| `plans[].timeout_ms` | 单次上游尝试超时；0 表示用剩余总预算 |
 | `plans[].rpm_limit` / `daily_token_limit` | 0 表示不限 |
 | `plans[].extra_headers` | 额外请求头（渠道自定义 Header、`anthropic-beta` 等） |
 | `routes[].alias` / `routes[].plans` | 模型别名 → 有序 plan 列表（决定失败转移顺序） |
 
-路由顺序：先按 alias 得到 plan 列表，再补上 `plans[].models` 里声明该模型的 plan，按 `priority` 降序，去重。
+路由顺序：先按 alias 得到 plan 列表（保持配置顺序），再补上 `plans[].models` 或 `default_model` 声明该模型的 plan（按 `priority` 降序），去重并剔除 disabled。使用 alias 时建议给每个候选 plan 配好 `default_model`，否则网关会把 alias 原样发给上游。
 
 ---
 
-## 7. 已知限制与验证清单
+## 8. 已知限制
 
-本仓库的代码在 Linux 沙箱中编写，**没有经过 Delphi 编译器验证**。首次在 Windows 上编译时可能需要现场修几处：
-
-1. `MR.Server.pas` 的 `TIdHTTPResponseInfo.TransferEncoding` 与 `TIdHTTPServer.OnCommandPost`：随 Delphi 版本不同可能有差异（Indy 10.6 有）。
-2. `MR.Upstream.pas` 用自定义 `TStream` 承接 `THTTPClient` 的响应流做增量读取；若某版本 RTL 是一次性写满，流式透传会退化为“整包到达后转发”（功能仍正确，只是不实时）。需要实测确认。
-3. 流式响应由 `MR.Server` 手工写 chunked 帧（`TransferEncoding = 'chunked'`）。若客户端收到异常帧，可先用 `curl -N` 验证；退路是改成 `Connection: close` 的裸流（不加 Content-Length，读完即关连接）。
-4. 上游 `max_tokens` 字段：新版 OpenAI 推理模型要求 `max_completion_tokens`，v0.1 统一发 `max_tokens`。
-5. 流式输出未做客户端断连检测，客户端提前断开时上游连接会继续到超时。
-
-其它限制：
-
-- 密钥以明文存在 `config.json`（该文件已在 `.gitignore` 中）；Windows DPAPI 加密列为待定项。
-- 用量统计只在内存里，重启清零；SQLite 持久化未做。
-- 流式仅支持同协议透传；跨协议流式返回 400 `stream_cross_wire_unsupported`，提示改用 `stream=false`。
+- 密钥以明文存在 `config.json`（该文件已在 `.gitignore` 中）；Windows DPAPI 加密列为后续工作。
+- 用量统计只在内存里，重启清零；SQLite 持久化未做。流式请求的 token 用量不会回填到 `request_done`（统一记 0），因为 v0.1 不在流式路径解析 usage。
+- 流式仅支持同协议透传；跨协议流式返回 400 `stream_cross_wire_unsupported`。
+- 流式未做客户端断连检测，客户端提前断开时上游连接可能继续到超时。
 - `count_tokens`、图片 URL 代理、组织/项目级 header 未支持。
+- 非流式转换统一发 `max_tokens`；只接受 `max_completion_tokens` 的推理模型暂未适配（同协议流式透传是原样转发，不受此限制）。
+- 非流式转换只携带公共字段（model / messages / temperature / top_p / max_tokens / stop / tools / stream），`response_format`、`tool_choice`、`logprobs` 等供应商特有字段不会跨协议传递；同协议流式透传不受影响。
+- `plans[].max_retries` 字段保留但 v0.1 未启用；失败转移由候选 plan 顺序和 `request.max_attempts` 控制。
 - 没有系统托盘 / 单实例 / 开机自启；Ctrl+C 退出时不会优雅关闭正在进行的请求。
+- 日志按天切分但不自动清理。
+- 本仓库未在 Delphi 编译器中验证（见 4.4）。
 
 ---
 
-## 8. 后续路线
+## 9. 后续路线
 
-1. Windows 上编译验证 + 用真实 plan 跑通非流式与透传流式。
+1. Windows 上编译验证 + 用真实 plan 跑通非流式与同协议流式。
 2. 跨协议 SSE 翻译（OpenAI chunk <-> Anthropic event）。
 3. SQLite 记录请求与用量（支持额度校准、成本估算）。
 4. 密钥 DPAPI 加密 + 可选 VCL 托盘外壳。

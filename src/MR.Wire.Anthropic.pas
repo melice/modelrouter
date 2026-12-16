@@ -95,7 +95,6 @@ var
   I: Integer;
   Block, SrcObj, InputObj: TJSONObject;
   BlockType, S: string;
-  Text: string;
   Part: TMRContentPart;
   Sub: TMRMessage;
 begin
@@ -124,7 +123,11 @@ begin
     BlockType := MRJsonStr(Block, 'type');
 
     if BlockType = 'text' then
-      AMsg.AddText(MRJsonStr(Block, 'text'))
+    begin
+      S := MRJsonStr(Block, 'text');
+      if S <> '' then
+        AMsg.AddText(S);
+    end
     else if BlockType = 'image' then
     begin
       SrcObj := MRJsonObj(Block, 'source');
@@ -174,9 +177,13 @@ begin
       AMsg.Content[High(AMsg.Content)] := Part;
     end
     else if BlockType = 'thinking' then
+    begin
       // 暂不保留思维链
-    else
-      S := MRJsonStr(Block, 'text');
+    end
+    else if BlockType = 'redacted_thinking' then
+    begin
+      // 暂不保留
+    end;
   end;
 end;
 
@@ -185,7 +192,7 @@ function ParseAnthropicMessagesRequest(const ABody: string; out AReq: TMRRequest
 var
   Root: TJSONValue;
   O, MsgObj, ToolObj: TJSONObject;
-  Msgs, ToolsArr, StopArr: TJSONArray;
+  Msgs, ToolsArr: TJSONArray;
   SysVal: TJSONValue;
   SysMsg: TMRMessage;
   Msg, ToolMsg: TMRMessage;
@@ -365,7 +372,7 @@ begin
       else
         RoleStr := 'user';
 
-      if (LastMsg <> nil) and (LastMsg.GetValue('role').Value = RoleStr) then
+      if (LastMsg <> nil) and (MRJsonStr(LastMsg, 'role') = RoleStr) then
       begin
         // Anthropic 要求 user/assistant 交替，同角色相邻消息合并
       end
@@ -521,11 +528,7 @@ begin
         Block := TJSONObject(Content.Items[I]);
         BlockType := MRJsonStr(Block, 'type');
         if BlockType = 'text' then
-        begin
-          if AResp.Text <> '' then
-            AResp.Text := AResp.Text + #10;
-          AResp.Text := AResp.Text + MRJsonStr(Block, 'text');
-        end
+          AResp.Text := AResp.Text + MRJsonStr(Block, 'text')
         else if BlockType = 'tool_use' then
         begin
           Call := Default(TMRToolCall);

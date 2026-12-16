@@ -48,6 +48,8 @@ type
     procedure Drain;
   public
     constructor Create(const ASink: TMRChunkProc);
+    /// 把最后一段没有换行结尾的数据也交出去（上游错误体常见）
+    procedure Flush;
     function Read(var Buffer; Count: Longint): Longint; override;
     function Write(const Buffer; Count: Longint): Longint; override;
     function Seek(const Offset: Int64; Origin: TSeekOrigin): Int64; override;
@@ -75,17 +77,18 @@ begin
   Old := Length(FPending);
   SetLength(FPending, Old + Count);
   Move(Buffer, FPending[Old], Count);
+  Inc(FPosition, Count);
   Drain;
   Result := Count;
 end;
 
 function TMRStreamSink.Seek(const Offset: Int64; Origin: TSeekOrigin): Int64;
 begin
-  case Origin of
-    soBeginning: FPosition := Offset;
-    soCurrent: Inc(FPosition, Offset);
-    soEnd: FPosition := Offset; // 接收器不支持回读
-  end;
+  if Origin = soBeginning then
+    FPosition := Offset
+  else if Origin = soCurrent then
+    Inc(FPosition, Offset);
+  // soEnd：只写不读，不支持从末尾定位
   Result := FPosition;
 end;
 
@@ -121,26 +124,63 @@ begin
   end;
 end;
 
+procedure TMRStreamSink.Flush;
+var
+  Line: string;
+begin
+  if (Length(FPending) = 0) or (not Assigned(FSink)) then
+    Exit;
+  Line := TEncoding.UTF8.GetString(FPending);
+  SetLength(FPending, 0);
+  if (Line <> '') and (Line[Length(Line)] <> #10) then
+    Line := Line + #10;
+  FSink(Line);
+end;
+
+procedure AddOrReplaceHeader(AList: TList<TNameValuePair>;
+  const AName, AValue: string);
+var
+  I: Integer;
+  Item: TNameValuePair;
+begin
+  for I := AList.Count - 1 downto 0 do
+    if SameText(AList[I].Name, AName) then
+      AList.Delete(I);
+  if AValue <> '' then
+  begin
+    Item.Name := AName;
+    Item.Value := AValue;
+    AList.Add(Item);
+  end;
+end;
+
 function BuildHeaders(APlan: TMRPlan; const AAccept: string): TNetHeaders;
 var
   List: TList<TNameValuePair>;
   Pair: TPair<string, string>;
+  I: Integer;
 begin
   List := TList<TNameValuePair>.Create;
   try
     if APlan.Wire = wfAnthropic then
     begin
-      List.Add(TNameValuePair.Create('x-api-key', APlan.ApiKey));
-      List.Add(TNameValuePair.Create('anthropic-version', '2023-06-01'));
+      AddOrReplaceHeader(List, 'x-api-key', APlan.ApiKey);
+      AddOrReplaceHeader(List, 'anthropic-version', '2023-06-01');
     end
-    else
-      List.Add(TNameValuePair.Create('Authorization', 'Bearer ' + APlan.ApiKey));
+    else if Trim(APlan.ApiKey) <> '' then
+      AddOrReplaceHeader(List, 'Authorization', 'Bearer ' + APlan.ApiKey);
 
-    List.Add(TNameValuePair.Create('Content-Type', 'application/json'));
-    List.Add(TNameValuePair.Create('Accept', AAccept));
+    AddOrReplaceHeader(List, 'Content-Type', 'application/json');
+    AddOrReplaceHeader(List, 'Accept', AAccept);
+
+    // 配置里的额外头最后写入，允许覆盖上面的默认值（例如自定义鉴权头）
     for Pair in APlan.ExtraHeaders do
-      List.Add(TNameValuePair.Create(Pair.Key, Pair.Value));
-    Result := List.ToArray;
+      if Trim(Pair.Key) <> '' then
+        AddOrReplaceHeader(List, Pair.Key, Pair.Value);
+
+    SetLength(Result, List.Count);
+    for I := 0 to List.Count - 1 do
+      Result[I] := List[I];
   finally
     List.Free;
   end;
@@ -148,11 +188,30 @@ end;
 
 { TMRUpstreamClient }
 
+/// 把响应流内容按 UTF-8 取出；THTTPClient 可能不重置 Position，这里自己复位
+function StreamToUtf8Text(AStream: TStream): string;
+var
+  Bytes: TBytes;
+  Size: Integer;
+begin
+  Result := '';
+  if AStream = nil then
+    Exit;
+  Size := Integer(AStream.Size);
+  if Size <= 0 then
+    Exit;
+  SetLength(Bytes, Size);
+  AStream.Position := 0;
+  AStream.ReadBuffer(Bytes[0], Size);
+  Result := TEncoding.UTF8.GetString(Bytes);
+end;
+
 class function TMRUpstreamClient.PostJson(APlan: TMRPlan; const APath, ABody: string;
   ATimeoutMs: Integer): TMRHttpResult;
 var
   Client: THTTPClient;
   Src: TStringStream;
+  RespStream: TMemoryStream;
   Resp: IHTTPResponse;
 begin
   Result.Completed := False;
@@ -162,6 +221,8 @@ begin
 
   Client := THTTPClient.Create;
   Src := TStringStream.Create(ABody, TEncoding.UTF8);
+  // 显式给出响应流：否则 4xx/5xx 时 THTTPClient 可能直接抛异常而不回传状态码与响应体
+  RespStream := TMemoryStream.Create;
   try
     Client.ConnectionTimeout := ATimeoutMs;
     Client.ResponseTimeout := ATimeoutMs;
@@ -169,20 +230,24 @@ begin
     Client.HandleRedirects := True;
     Src.Position := 0;
     try
-      Resp := Client.Post(APlan.UpstreamUrl(APath), Src, nil,
+      Resp := Client.Post(APlan.UpstreamUrl(APath), Src, RespStream,
         BuildHeaders(APlan, 'application/json'));
       Result.Completed := True;
       Result.StatusCode := Resp.StatusCode;
-      Result.Body := Resp.ContentAsString(TEncoding.UTF8);
+      Result.Body := StreamToUtf8Text(RespStream);
     except
       on E: Exception do
       begin
         Result.Completed := False;
         Result.StatusCode := 0;
+        // 异常前可能已经收到部分响应体，一并带上便于排查
+        Result.Body := StreamToUtf8Text(RespStream);
         Result.ErrorMessage := E.ClassName + ': ' + E.Message;
       end;
     end;
   finally
+    Resp := nil;
+    RespStream.Free;
     Src.Free;
     Client.Free;
   end;
@@ -215,6 +280,8 @@ begin
         BuildHeaders(APlan, 'text/event-stream'));
       Result := True;
       AStatusCode := Resp.StatusCode;
+      // 上游可能最后一行没有换行（尤其是 JSON 错误体），这里补一次
+      Sink.Flush;
     except
       on E: Exception do
       begin
