@@ -1,0 +1,58 @@
+{
+  "server": {
+    "host": "127.0.0.1",
+    "port": 8787,
+    "max_threads": 32,
+    "client_api_key": "local-dev-key"
+  },
+  "logging": {
+    "dir": "logs",
+    "level": "info",
+    "log_bodies": false
+  },
+  "request": {
+    "total_timeout_ms": 120000,
+    "max_attempts": 3
+  },
+  "plans": [
+    {
+      "id": "openai-main",
+      "display_name": "OpenAI 官方 / 兼容渠道",
+      "vendor": "openai",
+      "wire": "openai",
+      "base_url": "https://api.openai.com/v1",
+      "api_key": "sk-REPLACE-ME",
+      "default_model": "gpt-4.1",
+      "models": ["gpt-4.1", "gpt-4.1-mini"],
+      "priority": 100,
+      "enabled": true,
+      "timeout_ms": 60000,
+      "max_retries": 0,
+      "rpm_limit": 60,
+      "daily_token_limit": 0
+    },
+    {
+      "id": "anthropic-main",
+      "display_name": "Anthropic 订阅",
+      "vendor": "anthropic",
+      "wire": "anthropic",
+      "base_url": "https://api.anthropic.com/v1",
+      "api_key": "sk-ant-REPLACE-ME",
+      "default_model": "claude-sonnet-4-5",
+      "models": ["claude-sonnet-4-5"],
+      "priority": 90,
+      "enabled": true,
+      "timeout_ms": 120000,
+      "rpm_limit": 30,
+      "extra_headers": {
+        "anthropic-beta": "prompt-caching-2024-07-31"
+      }
+    }
+  ],
+  "routes": [
+    {
+      "alias": "coding-default",
+      "plans": ["openai-main", "anthropic-main"]
+    }
+  ]
+}

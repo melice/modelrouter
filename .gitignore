@@ -1,0 +1,26 @@
+# Delphi / RAD Studio
+*.dcu
+*.dcp
+*.dsk
+*.local
+*.identcache
+*.stat
+*.tmp
+__history/
+__recovery/
+Win32/
+Win64/
+*.exe
+*.map
+*.rsm
+*.drc
+*.dproj.local
+
+# 运行时产物
+logs/
+config.json
+*.log
+
+# 其它
+.DS_Store
+Thumbs.db
